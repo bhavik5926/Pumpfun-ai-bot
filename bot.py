@@ -6,12 +6,8 @@ import websockets
 import base58
 from google import genai
 from google.genai import types
-from dotenv import load_dotenv
 from solders.keypair import Keypair
 from solders.transaction import VersionedTransaction
-from solana.rpc.api import Client as SolanaClient
-
-load_dotenv()
 
 # --- ENVIRONMENT VARIABLES ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
@@ -40,7 +36,6 @@ DEMO_WALLET = {
 }
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
-solana_client = SolanaClient(RPC_URL)
 active_trades = {}
 
 wallet_keypair = None
@@ -79,7 +74,7 @@ async def telegram_command_listener():
                     continue
 
                 parts = text.split()
-                cmd = parts.lower()
+                cmd = parts[0].lower()
 
                 if cmd == "/status":
                     mode = "🟡 PAPER" if CONFIG["paper_trading"] else "🟢 LIVE REAL"
@@ -113,19 +108,19 @@ async def telegram_command_listener():
                     send_tg("🔄 Demo Wallet reset to *10.00 SOL*!")
 
                 elif cmd == "/tp" and len(parts) > 1:
-                    CONFIG["take_profit"] = float(parts)
+                    CONFIG["take_profit"] = float(parts[1])
                     send_tg(f"✅ Take Profit updated to *+{CONFIG['take_profit']}%*")
 
                 elif cmd == "/sl" and len(parts) > 1:
-                    CONFIG["stop_loss"] = -abs(float(parts))
+                    CONFIG["stop_loss"] = -abs(float(parts[1]))
                     send_tg(f"✅ Stop Loss updated to *{CONFIG['stop_loss']}%*")
 
                 elif cmd == "/amount" and len(parts) > 1:
-                    CONFIG["buy_amount_sol"] = float(parts)
+                    CONFIG["buy_amount_sol"] = float(parts[1])
                     send_tg(f"✅ Buy Amount updated to *{CONFIG['buy_amount_sol']} SOL*")
 
                 elif cmd == "/mode" and len(parts) > 1:
-                    if parts.lower() == "live":
+                    if parts[1].lower() == "live":
                         if not wallet_keypair:
                             send_tg("❌ Error: `SOLANA_PRIVATE_KEY` set nahi hai!")
                         else:
@@ -152,7 +147,21 @@ async def telegram_command_listener():
             await asyncio.sleep(3)
         await asyncio.sleep(1)
 
-# --- 2. REAL & PAPER TRADE EXECUTION ---
+# --- 2. DIRECT RPC TRANSACTION HELPER (No solana-py needed) ---
+def send_solana_tx(tx_bytes):
+    encoded_tx = base58.b58encode(tx_bytes).decode("utf-8")
+    rpc_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sendTransaction",
+        "params": [encoded_tx, {"skipPreflight": True, "maxRetries": 3}]
+    }
+    res = requests.post(RPC_URL, json=rpc_payload, timeout=10).json()
+    if "result" in res:
+        return res["result"]
+    raise Exception(res.get("error", "Unknown RPC Error"))
+
+# --- 3. REAL & PAPER TRADE EXECUTION ---
 async def execute_trade(action, mint, symbol, current_mcap, reason=""):
     buy_amt = CONFIG["buy_amount_sol"]
 
@@ -208,7 +217,7 @@ async def execute_trade(action, mint, symbol, current_mcap, reason=""):
         if res.status_code == 200:
             tx = VersionedTransaction.from_bytes(res.content)
             signed_tx = VersionedTransaction(tx.message, [wallet_keypair])
-            tx_sig = solana_client.send_raw_transaction(bytes(signed_tx)).value
+            tx_sig = await asyncio.to_thread(send_solana_tx, bytes(signed_tx))
             
             if action == "buy":
                 active_trades[mint] = {"symbol": symbol, "entry": current_mcap, "peak": current_mcap, "invested": buy_amt}
@@ -224,13 +233,7 @@ async def execute_trade(action, mint, symbol, current_mcap, reason=""):
         send_tg(f"❌ Blockchain Tx Error ({symbol}): {str(e)}")
         return False
 
-# --- 3. SECURITY & FREE GEMINI AI ANALYSIS ---
+# --- 4. SECURITY & FREE GEMINI AI ANALYSIS ---
 def analyze_token(data):
     mint = data.get("mint")
     try:
-        rug = requests.get(f"https://rugcheck.xyz{mint}/report/summary", timeout=4).json()
-        if rug.get("score", 1000) > 500:
-            return {"action": "SKIP", "confidence": 0, "reason": "High RugCheck Risk"}
-    except:
-        return {"action": "SKIP", "confidence": 0, "reason": "RugCheck Failed"}
-
