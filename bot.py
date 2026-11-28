@@ -237,3 +237,5 @@ async def execute_trade(action, mint, symbol, current_mcap, reason=""):
 def analyze_token(data):
     mint = data.get("mint")
     try:
+
+
