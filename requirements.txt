@@ -1,0 +1,6 @@
+websockets
+requests
+openai
+solana
+solders
+python-dotenv
