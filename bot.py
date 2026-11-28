@@ -16,221 +16,160 @@ SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
 CONFIG = {
-    "paper_trading": True,
-    "bot_running": True,
-    "buy_amount_sol": 0.05,
-    "take_profit": 100.0,
-    "stop_loss": -25.0,
-    "trailing_stop": 15.0
+    "paper": True, "running": True, "amount": 0.05,
+    "tp": 100.0, "sl": -25.0, "trail": 15.0
 }
+DEMO = {"start": 10.0, "bal": 10.0, "w": 0, "l": 0}
 
-DEMO_WALLET = {
-    "starting_balance": 10.0,
-    "balance": 10.0,
-    "wins": 0,
-    "losses": 0,
-    "total_trades": 0
-}
+ai = genai.Client(api_key=GEMINI_API_KEY)
+trades = {}
+kp = Keypair.from_bytes(base58.b58decode(SOLANA_PRIVATE_KEY)) if SOLANA_PRIVATE_KEY else None
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
-active_trades = {}
+def tg(msg):
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        try:
+            requests.post(f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage",
+                          json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
+        except Exception:
+            pass
 
-wallet_keypair = None
-if SOLANA_PRIVATE_KEY:
-    try:
-        wallet_keypair = Keypair.from_bytes(base58.b58decode(SOLANA_PRIVATE_KEY))
-    except Exception as e:
-        print("Wallet Key Error:", e)
-
-def send_tg(msg):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print(msg)
-        return
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
-    try:
-        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"}, timeout=5)
-    except Exception as e:
-        print("TG Send Error:", e)
-
-async def telegram_command_listener():
-    last_update_id = 0
+async def tg_cmd():
+    uid = 0
     url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/getUpdates"
     while True:
         try:
-            res = await asyncio.to_thread(requests.get, url, params={"offset": last_update_id + 1, "timeout": 10}, timeout=15)
-            data = res.json()
-            for update in data.get("result", []):
-                last_update_id = update["update_id"]
-                msg = update.get("message", {})
-                chat_id = str(msg.get("chat", {}).get("id"))
-                text = msg.get("text", "").strip()
-
-                if chat_id != TELEGRAM_CHAT_ID or not text.startswith("/"):
+            res = await asyncio.to_thread(requests.get, url, params={"offset": uid + 1, "timeout": 10}, timeout=15)
+            for u in res.json().get("result", []):
+                uid = u["update_id"]
+                m = u.get("message", {})
+                if str(m.get("chat", {}).get("id")) != TELEGRAM_CHAT_ID:
                     continue
-
-                parts = text.split()
-                cmd = parts[0].lower()
-
-                if cmd == "/status":
-                    mode = "PAPER" if CONFIG["paper_trading"] else "LIVE REAL"
-                    state = "RUNNING" if CONFIG["bot_running"] else "STOPPED"
-                    status_msg = (
-                        f"BOT STATUS\n"
-                        f"State: {state} | Mode: {mode}\n"
-                        f"Buy Amount: {CONFIG['buy_amount_sol']} SOL\n"
-                        f"Take Profit: +{CONFIG['take_profit']}%\n"
-                        f"Stop Loss: {CONFIG['stop_loss']}%\n"
-                        f"Active Trades: {len(active_trades)}"
-                    )
-                    send_tg(status_msg)
-
-                elif cmd == "/pnl":
-                    net_profit = DEMO_WALLET["balance"] - DEMO_WALLET["starting_balance"]
-                    win_rate = (DEMO_WALLET["wins"] / DEMO_WALLET["total_trades"] * 100) if DEMO_WALLET["total_trades"] > 0 else 0
-                    pnl_msg = (
-                        f"DEMO WALLET REPORT\n"
-                        f"Starting Balance: {DEMO_WALLET['starting_balance']:.2f} SOL\n"
-                        f"Current Balance: {DEMO_WALLET['balance']:.4f} SOL\n"
-                        f"Net Profit/Loss: {net_profit:+.4f} SOL\n"
-                        f"Total Trades: {DEMO_WALLET['total_trades']} (W: {DEMO_WALLET['wins']} | L: {DEMO_WALLET['losses']})\n"
-                        f"Win Rate: {win_rate:.1f}%"
-                    )
-                    send_tg(pnl_msg)
-
-                elif cmd == "/resetdemo":
-                    DEMO_WALLET.update({"balance": 10.0, "wins": 0, "losses": 0, "total_trades": 0})
-                    active_trades.clear()
-                    send_tg("Demo Wallet reset to 10.00 SOL!")
-
-                elif cmd == "/tp" and len(parts) > 1:
-                    CONFIG["take_profit"] = float(parts[1])
-                    send_tg(f"Take Profit updated to +{CONFIG['take_profit']}%")
-
-                elif cmd == "/sl" and len(parts) > 1:
-                    CONFIG["stop_loss"] = -abs(float(parts[1]))
-                    send_tg(f"Stop Loss updated to {CONFIG['stop_loss']}%")
-
-                elif cmd == "/amount" and len(parts) > 1:
-                    CONFIG["buy_amount_sol"] = float(parts[1])
-                    send_tg(f"Buy Amount updated to {CONFIG['buy_amount_sol']} SOL")
-
-                elif cmd == "/mode" and len(parts) > 1:
-                    if parts[1].lower() == "live":
-                        if not wallet_keypair:
-                            send_tg("Error: SOLANA_PRIVATE_KEY set nahi hai!")
-                        else:
-                            CONFIG["paper_trading"] = False
-                            send_tg("LIVE TRADING ACTIVATED! Real SOL use hoga.")
-                    else:
-                        CONFIG["paper_trading"] = True
-                        send_tg("PAPER TRADING ACTIVATED! Safe simulation mode.")
-
-                elif cmd == "/stop":
-                    CONFIG["bot_running"] = False
-                    send_tg("Bot scanning paused.")
-
-                elif cmd == "/start":
-                    CONFIG["bot_running"] = True
-                    send_tg("Bot scanning resumed!")
-
-                elif cmd == "/sellall":
-                    send_tg("Emergency Selling all active positions...")
-                    for mint in list(active_trades.keys()):
-                        await execute_trade("sell", mint, active_trades[mint]["symbol"], active_trades[mint]["entry"], "Manual /sellall")
-
+                t = m.get("text", "").strip().split()
+                if not t:
+                    continue
+                c = t.lower()
+                if c == "/status":
+                    tg(f"Run:{CONFIG['running']} | Paper:{CONFIG['paper']} | Amt:{CONFIG['amount']} | TP:+{CONFIG['tp']}% | SL:{CONFIG['sl']}% | Open:{len(trades)}")
+                elif c == "/pnl":
+                    tg(f"Bal: {DEMO['bal']:.4f} SOL (Net: {DEMO['bal']-10:+.4f}) | W:{DEMO['w']} L:{DEMO['l']}")
+                elif c == "/resetdemo":
+                    DEMO.update({"bal": 10.0, "w": 0, "l": 0})
+                    trades.clear()
+                    tg("Demo reset to 10.0 SOL")
+                elif c == "/tp" and len(t) > 1:
+                    CONFIG["tp"] = float(t)
+                    tg(f"TP set to +{CONFIG['tp']}%")
+                elif c == "/sl" and len(t) > 1:
+                    CONFIG["sl"] = -abs(float(t))
+                    tg(f"SL set to {CONFIG['sl']}%")
+                elif c == "/amount" and len(t) > 1:
+                    CONFIG["amount"] = float(t)
+                    tg(f"Amount set to {CONFIG['amount']} SOL")
+                elif c == "/mode" and len(t) > 1:
+                    CONFIG["paper"] = (t.lower() != "live")
+                    tg(f"Paper Mode: {CONFIG['paper']}")
+                elif c == "/stop":
+                    CONFIG["running"] = False
+                    tg("Bot Paused")
+                elif c == "/start":
+                    CONFIG["running"] = True
+                    tg("Bot Running")
+                elif c == "/sellall":
+                    for mint in list(trades.keys()):
+                        await trade_exec("sell", mint, trades[mint]["sym"], trades[mint]["entry"], "SellAll")
         except Exception:
             await asyncio.sleep(3)
         await asyncio.sleep(1)
 
-def send_solana_tx(tx_bytes):
-    encoded_tx = base58.b58encode(tx_bytes).decode("utf-8")
-    rpc_payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "sendTransaction",
-        "params": [encoded_tx, {"skipPreflight": True, "maxRetries": 3}]
-    }
-    res = requests.post(RPC_URL, json=rpc_payload, timeout=10).json()
-    if "result" in res:
-        return res["result"]
-    raise Exception(res.get("error", "Unknown RPC Error"))
+def send_tx(tx_bytes):
+    enc = base58.b58encode(tx_bytes).decode("utf-8")
+    r = requests.post(RPC_URL, json={"jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": [enc, {"skipPreflight": True}]}, timeout=10).json()
+    return r["result"]
 
-async def execute_trade(action, mint, symbol, current_mcap, reason=""):
-    buy_amt = CONFIG["buy_amount_sol"]
-    if CONFIG["paper_trading"]:
-        if action == "buy":
-            if DEMO_WALLET["balance"] < buy_amt:
-                send_tg("Demo Balance Low! Trade skipped. /resetdemo use karein.")
+async def trade_exec(act, mint, sym, mcap, rsn=""):
+    amt = CONFIG["amount"]
+    if CONFIG["paper"]:
+        if act == "buy":
+            if DEMO["bal"] < amt:
                 return False
-            DEMO_WALLET["balance"] -= buy_amt
-            active_trades[mint] = {"symbol": symbol, "entry": current_mcap, "peak": current_mcap, "invested": buy_amt}
-            send_tg(f"[PAPER BUY] {symbol}\nInvested: {buy_amt} SOL\nDemo Balance: {DEMO_WALLET['balance']:.4f} SOL\nReason: {reason}")
-        elif action == "sell" and mint in active_trades:
-            trade = active_trades.pop(mint)
-            entry = trade["entry"]
-            invested = trade["invested"]
-            pnl_pct = ((current_mcap - entry) / entry) * 100 if current_mcap > 0 else 0
-            returned_sol = invested * (1 + (pnl_pct / 100))
-            profit_sol = returned_sol - invested
-            DEMO_WALLET["balance"] += returned_sol
-            DEMO_WALLET["total_trades"] += 1
-            if profit_sol >= 0:
-                DEMO_WALLET["wins"] += 1
-            else:
-                DEMO_WALLET["losses"] += 1
-            send_tg(
-                f"[PAPER SELL] {symbol}\n"
-                f"PnL: {pnl_pct:+.2f}% ({profit_sol:+.4f} SOL)\n"
-                f"New Balance: {DEMO_WALLET['balance']:.4f} SOL\n"
-                f"Reason: {reason}"
-            )
+            DEMO["bal"] -= amt
+            trades[mint] = {"sym": sym, "entry": mcap, "peak": mcap, "inv": amt}
+            tg(f"[PAPER BUY] {sym} | Bal: {DEMO['bal']:.3f} SOL | {rsn}")
+        elif act == "sell" and mint in trades:
+            tr = trades.pop(mint)
+            pnl = ((mcap - tr["entry"]) / tr["entry"]) * 100 if mcap > 0 else 0
+            ret = tr["inv"] * (1 + pnl / 100)
+            DEMO["bal"] += ret
+            DEMO["w" if ret >= tr["inv"] else "l"] += 1
+            tg(f"[PAPER SELL] {sym} | PnL: {pnl:+.1f}% | Bal: {DEMO['bal']:.3f} SOL | {rsn}")
         return True
 
-    if not wallet_keypair:
-        send_tg("Real Trade Failed: Wallet key missing.")
+    if not kp:
         return False
-
     try:
-        payload = {
-            "publicKey": str(wallet_keypair.pubkey()),
-            "action": action,
-            "mint": mint,
-            "amount": buy_amt if action == "buy" else "100%",
-            "denominatedInSol": "true" if action == "buy" else "false",
-            "slippage": 15,
-            "priorityFee": 0.0005,
-            "pool": "pump"
-        }
-        res = await asyncio.to_thread(requests.post, "https://pumpportal.fun", json=payload, timeout=10)
+        p = {"publicKey": str(kp.pubkey()), "action": act, "mint": mint, "amount": amt if act == "buy" else "100%",
+             "denominatedInSol": "true" if act == "buy" else "false", "slippage": 15, "priorityFee": 0.0005, "pool": "pump"}
+        res = await asyncio.to_thread(requests.post, "https://pumpportal.fun", json=p, timeout=10)
         if res.status_code == 200:
             tx = VersionedTransaction.from_bytes(res.content)
-            signed_tx = VersionedTransaction(tx.message, [wallet_keypair])
-            tx_sig = await asyncio.to_thread(send_solana_tx, bytes(signed_tx))
-            if action == "buy":
-                active_trades[mint] = {"symbol": symbol, "entry": current_mcap, "peak": current_mcap, "invested": buy_amt}
-                send_tg(f"[REAL BUY] {symbol}\nTx: https://solscan.io{tx_sig}\nReason: {reason}")
+            stx = VersionedTransaction(tx.message, [kp])
+            sig = await asyncio.to_thread(send_tx, bytes(stx))
+            if act == "buy":
+                trades[mint] = {"sym": sym, "entry": mcap, "peak": mcap, "inv": amt}
+                tg(f"[REAL BUY] {sym} | https://solscan.io{sig}")
             else:
-                active_trades.pop(mint, None)
-                send_tg(f"[REAL SELL] {symbol}\nTx: https://solscan.io{tx_sig}\nReason: {reason}")
+                trades.pop(mint, None)
+                tg(f"[REAL SELL] {sym} | {rsn} | https://solscan.io{sig}")
             return True
-        else:
-            send_tg(f"Trade API Error ({symbol}): {res.text}")
-            return False
     except Exception as e:
-        send_tg(f"Blockchain Tx Error ({symbol}): {str(e)}")
-        return False
+        tg(f"Tx Error: {e}")
+    return False
 
-def analyze_token(data):
-    mint = data.get("mint")
+def ai_check(d):
     try:
-        rug = requests.get(f"https://rugcheck.xyz{mint}/report/summary", timeout=4).json()
+        rug = requests.get(f"https://rugcheck.xyz{d.get('mint')}/report/summary", timeout=4).json()
         if rug.get("score", 1000) > 500:
-            return {"action": "SKIP", "confidence": 0, "reason": "High RugCheck Risk"}
+            return {"action": "SKIP", "conf": 0, "reason": "Rug Risk"}
     except Exception:
-        return {"action": "SKIP", "confidence": 0, "reason": "RugCheck Failed"}
+        return {"action": "SKIP", "conf": 0, "reason": "Rug Fail"}
 
-    prompt = (
-        f"Analyze this Pump.fun token for a quick momentum trade. "
-        f"Name: {data.get('name')} ({data.get('symbol')}), "
-        f"MarketCap (SOL): {data.get('marketCapSol')}, "
-        f"Dev Initial Buy (SOL): {data.get('initialBuy')}, "
+    q = f"Analyze Pump.fun token: {d.get('name')} ({d.get('symbol')}), MCap:{d.get('marketCapSol')}, DevBuy:{d.get('initialBuy')}. Skip if DevBuy>4. Reply JSON: {{\"action\":\"BUY\" or \"SKIP\", \"conf\":0-100, \"reason\":\"short\"}}"
+    try:
+        r = ai.models.generate_content(model="gemini-2.5-flash", contents=q, config=types.GenerateContentConfig(response_mime_type="application/json"))
+        return json.loads(r.text)
+    except Exception:
+        return {"action": "SKIP", "conf": 0, "reason": "AI Err"}
+
+async def stream():
+    tg("Free Gemini AI Bot Online! Demo: 10.0 SOL | Commands: /pnl /status /tp /sl /resetdemo")
+    async with websockets.connect("wss://pumpportal.fun/api/data") as ws:
+        await ws.send(json.dumps({"method": "subscribeNewToken"}))
+        while True:
+            try:
+                d = json.loads(await ws.recv())
+                tx, mint = d.get("txType"), d.get("mint")
+                if tx == "create" and CONFIG["running"] and len(trades) < 3:
+                    dec = await asyncio.to_thread(ai_check, d)
+                    if dec.get("action") == "BUY" and dec.get("conf", 0) >= 75:
+                        if await trade_exec("buy", mint, d.get("symbol"), float(d.get("marketCapSol", 30)), dec.get("reason", "")):
+                            await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
+                    await asyncio.sleep(4)
+                elif tx in ["buy", "sell"] and mint in trades:
+                    mc = float(d.get("marketCapSol", 0))
+                    if mc <= 0:
+                        continue
+                    tr = trades[mint]
+                    tr["peak"] = max(tr["peak"], mc)
+                    pnl = ((mc - tr["entry"]) / tr["entry"]) * 100
+                    drop = ((tr["peak"] - mc) / tr["peak"]) * 100
+                    if pnl >= CONFIG["tp"] or pnl <= CONFIG["sl"] or (pnl > 20 and drop >= CONFIG["trail"]):
+                        await trade_exec("sell", mint, tr["sym"], mc, f"Exit {pnl:+.1f}%")
+                        await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": [mint]}))
+            except Exception:
+                await asyncio.sleep(2)
+
+async def main():
+    await asyncio.gather(tg_cmd(), stream())
+
+if __name__ == "__main__":
+    asyncio.run(main())
