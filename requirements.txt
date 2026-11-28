@@ -4,3 +4,4 @@ openai
 solana
 solders
 python-dotenv
+base58
