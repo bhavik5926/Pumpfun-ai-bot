@@ -11,8 +11,8 @@ from solders.transaction import VersionedTransaction
 
 # Dono naam support karega (GEMINI_API_KEY ya GOOGLE_API_KEY)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
+TELEGRAM_BOT_TOKEN = os.getenv("9029019542:AAF049dA7lgUFZ-AVh-AdDZAiphI2HYelX0")
+TELEGRAM_CHAT_ID = str(os.getenv("8466057689", ""))
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
@@ -41,12 +41,18 @@ async def web_server():
         await server.serve_forever()
 
 def tg(msg):
-    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
-        try:
-            requests.post(f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage",
-                          json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
-        except Exception:
-            pass
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("MISSING TG TOKEN OR CHAT ID!")
+        return
+    try:
+        r = requests.post(
+            f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
+            timeout=5
+        )
+        print("TG API Response:", r.status_code, r.text)
+    except Exception as e:
+        print("TG Send Error:", e)
 
 async def tg_cmd():
     uid = 0
@@ -191,4 +197,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-w
