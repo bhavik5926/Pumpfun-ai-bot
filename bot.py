@@ -15,7 +15,7 @@ TELEGRAM_CHAT_ID = "8466057689"
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
-TG_BASE = "https://telegram.org/" + "bot" + TELEGRAM_BOT_TOKEN
+TG_BASE = "https://api.telegram.org/" + "bot" + TELEGRAM_BOT_TOKEN
 
 CONFIG = {
     "paper": True, "running": True, "amount": 0.05,
