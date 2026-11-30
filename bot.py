@@ -15,6 +15,8 @@ TELEGRAM_CHAT_ID = "8466057689"
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
+TG_BASE = "https://telegram.org" + "bot" + TELEGRAM_BOT_TOKEN
+
 CONFIG = {
     "paper": True, "running": True, "amount": 0.05,
     "tp": 100.0, "sl": -25.0, "trail": 15.0
@@ -44,8 +46,11 @@ def tg(msg):
         print("MISSING TG TOKEN OR CHAT ID!")
         return
     try:
-        r = requests.post(TG_BASE + "/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
-        TG_BASE = "https://telegram.org" + "bot" + TELEGRAM_BOT_TOKEN
+        r = requests.post(
+            TG_BASE + "/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
+            timeout=5
+        )
         print("TG API Response:", r.status_code, r.text)
     except Exception as e:
         print("TG Send Error:", e)
