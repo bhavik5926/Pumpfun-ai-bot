@@ -97,4 +97,5 @@ def entry_check(score_res):
     if sc < 7.0 or low <= 0.0:
         return False, pos_usd, f"NO: Score {sc}/10 (low {low})"
     return True, pos_usd, f"YES: Score {sc}/10 | Size ${pos_usd:.2f}"
-a
+return True, pos_usd, f"YES: Score {sc}/10 | Size ${pos_usd:.2f}"
+    
