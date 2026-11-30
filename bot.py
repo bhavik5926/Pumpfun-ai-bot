@@ -65,17 +65,22 @@ async def tg_cmd():
     while True:
         try:
             res = await asyncio.to_thread(requests.get, TG_BASE + "/getUpdates", params={"offset": uid + 1, "timeout": 10}, timeout=15)
-            for u in res.json().get("result", []):
+            data = res.json()
+            if not data.get("ok"):
+                print("TG getUpdates Error:", data)
+            for u in data.get("result", []):
                 uid = u["update_id"]
                 m = u.get("message", {})
-                if str(m.get("chat", {}).get("id")).strip() != str(TELEGRAM_CHAT_ID).strip():
+                chat_id = str(m.get("chat", {}).get("id", "")).strip()
+                if chat_id != str(TELEGRAM_CHAT_ID).strip():
+                    print("Ignored Chat ID:", chat_id)
                     continue
                 raw = m.get("text", "").strip()
                 if not raw.startswith("/"):
                     continue
                 parts = raw.split(" ", 1)
-                cmd = parts.lower()
-                arg = parts.strip() if len(parts) > 1 else ""
+                cmd = parts[0].lower()
+                arg = parts[1].strip() if len(parts) > 1 else ""
                 if cmd in ["/status", "/pnl"]:
                     tg(f"Bank: ${DESK['bank']:.2f} ({today_pnl():+.1f}%) | Pos: {len(positions)}/3 | Watch: {len(watchlist)} | Paper: {DESK['paper']} | Run: {DESK['running']}")
                 elif cmd == "/review":
@@ -104,7 +109,8 @@ async def tg_cmd():
                 elif cmd == "/sellall":
                     for m_id in list(positions.keys()):
                         await exec_order("sell", m_id, positions[m_id]["sym"], positions[m_id]["entry"], 0, 100, "SellAll")
-        except Exception:
+        except Exception as e:
+            print("TG Cmd Loop Error:", e)
             await asyncio.sleep(3)
         await asyncio.sleep(1)
 
