@@ -10,7 +10,7 @@ TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
-TG_BASE = "https://telegram.org" + "bot" + TELEGRAM_BOT_TOKEN
+TG_BASE = "https://telegram.org/" + "bot" + TELEGRAM_BOT_TOKEN
 
 DESK = {
     "paper": True, "running": True,
