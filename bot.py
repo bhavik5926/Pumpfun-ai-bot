@@ -46,9 +46,9 @@ def tg(msg):
         return
     try:
         r = requests.post(
-            f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
-            timeout=5
+    f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage",
+    json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
+    timeout=5
         )
         print("TG API Response:", r.status_code, r.text)
     except Exception as e:
