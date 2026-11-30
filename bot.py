@@ -25,6 +25,21 @@ ai = genai.Client(api_key=GEMINI_API_KEY)
 trades = {}
 kp = Keypair.from_bytes(base58.b58decode(SOLANA_PRIVATE_KEY)) if SOLANA_PRIVATE_KEY else None
 
+# --- RENDER FREE WEB SERVICE PORT SERVER (UptimeRobot Support) ---
+async def web_server():
+    async def handle(reader, writer):
+        await reader.read(1024)
+        response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nBot is Running"
+        writer.write(response)
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    port = int(os.environ.get("PORT", 10000))
+    server = await asyncio.start_server(handle, "0.0.0.0", port)
+    async with server:
+        await server.serve_forever()
+
 def tg(msg):
     if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
         try:
@@ -47,7 +62,7 @@ async def tg_cmd():
                 t = m.get("text", "").strip().split()
                 if not t:
                     continue
-                c = t.lower()
+                c = t[0].lower()
                 if c == "/status":
                     tg(f"Run:{CONFIG['running']} | Paper:{CONFIG['paper']} | Amt:{CONFIG['amount']} | TP:+{CONFIG['tp']}% | SL:{CONFIG['sl']}% | Open:{len(trades)}")
                 elif c == "/pnl":
@@ -57,16 +72,16 @@ async def tg_cmd():
                     trades.clear()
                     tg("Demo reset to 10.0 SOL")
                 elif c == "/tp" and len(t) > 1:
-                    CONFIG["tp"] = float(t)
+                    CONFIG["tp"] = float(t[1])
                     tg(f"TP set to +{CONFIG['tp']}%")
                 elif c == "/sl" and len(t) > 1:
-                    CONFIG["sl"] = -abs(float(t))
+                    CONFIG["sl"] = -abs(float(t[1]))
                     tg(f"SL set to {CONFIG['sl']}%")
                 elif c == "/amount" and len(t) > 1:
-                    CONFIG["amount"] = float(t)
+                    CONFIG["amount"] = float(t[1])
                     tg(f"Amount set to {CONFIG['amount']} SOL")
                 elif c == "/mode" and len(t) > 1:
-                    CONFIG["paper"] = (t.lower() != "live")
+                    CONFIG["paper"] = (t[1].lower() != "live")
                     tg(f"Paper Mode: {CONFIG['paper']}")
                 elif c == "/stop":
                     CONFIG["running"] = False
@@ -169,7 +184,7 @@ async def stream():
                 await asyncio.sleep(2)
 
 async def main():
-    await asyncio.gather(tg_cmd(), stream())
+    await asyncio.gather(web_server(), tg_cmd(), stream())
 
 if __name__ == "__main__":
     asyncio.run(main())
