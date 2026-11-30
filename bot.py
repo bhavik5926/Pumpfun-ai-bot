@@ -172,7 +172,7 @@ async def dex_and_timer_loop():
                     min_age = DESK["dex_min_age"] if w["src"] == "DEX" else DESK["pump_min_age"]
                     if age_min < min_age:
                         continue
-                    watchliwst.pop(mint, None)
+                    watchlist.pop(mint, None)
                     ok, rsn = await asyncio.to_thread(run_killer, mint, w["src"], w["liq_usd"], age_min, w["dev"])
                     if not ok:
                         LOG["killed"].append({"sym": w["sym"], "rsn": rsn})
