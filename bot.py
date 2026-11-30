@@ -172,9 +172,49 @@ async def dex_and_timer_loop():
                     min_age = DESK["dex_min_age"] if w["src"] == "DEX" else DESK["pump_min_age"]
                     if age_min < min_age:
                         continue
-                    watchlist.pop(mint, None)
+                    watchliwst.pop(mint, None)
                     ok, rsn = await asyncio.to_thread(run_killer, mint, w["src"], w["liq_usd"], age_min, w["dev"])
                     if not ok:
                         LOG["killed"].append({"sym": w["sym"], "rsn": rsn})
                         continue
-w
+                                         watchlist.pop(mint, None)
+                    ok, rsn = await asyncio.to_thread(run_killer, mint, w["src"], w["liq_usd"], age_min, w["dev"])
+                    if not ok:
+                        LOG["killed"].append({"sym": w["sym"], "rsn": rsn})
+                        continue
+                    sc_res = await asyncio.to_thread(run_scorer, w["sym"], w["src"], w["mc_usd"], w["liq_usd"], DESK["bank"] * 0.2, w["b"], w["s"], age_min)
+                    can, sz, emsg = entry_check(sc_res)
+                    if can:
+                        await exec_order("buy", mint, w["sym"], w["mc_usd"], sz, 100, emsg, w["src"])
+                    elif 5.0 <= float(sc_res.get("score", 0)) < 7.0:
+                        LOG["skipped"].append({"sym": w["sym"], "sc": sc_res.get("score")})
+
+                if positions:
+                    pos_mints = ",".join(positions.keys())
+                    p_res = await asyncio.to_thread(requests.get, f"https://dexscreener.com{pos_mints}", timeout=6)
+                    prices = {p["baseToken"]["address"]: float(p.get("fdv", 0)) for p in (p_res.json().get("pairs", []) or [])}
+                    for mint in list(positions.keys()):
+                        mc = prices.get(mint, 0)
+                        if mc <= 0:
+                            continue
+                        p = positions[mint]
+                        p["high"] = max(p["high"], mc)
+                        pnl = ((mc - p["entry"]) / p["entry"]) * 100
+                        drop = ((p["high"] - mc) / p["high"]) * 100
+                        hrs = (now - p["t"]) / 3600.0
+                        if not p["tp1"] and pnl >= DESK["tp1"]:
+                            p["tp1"] = True
+                            p["sl"] = 0.0
+                            await exec_order("sell", mint, p["sym"], mc, 0, 50, "TP1 +60% (SL->Entry)")
+                        elif pnl >= DESK["tp2"] or (p["tp1"] and drop >= DESK["trail"]) or pnl <= p["sl"] or (hrs >= DESK["time_hrs"] and -10 <= pnl <= 10):
+                            await exec_order("sell", mint, p["sym"], mc, 0, 100, f"Exit {pnl:+.1f}%")
+        except Exception as e:
+            print("Timer Loop Err:", e)
+        await asyncio.sleep(20)
+
+async def main():
+    await asyncio.gather(web_server(), tg_cmd(), pump_stream(), dex_and_timer_loop())
+
+if __name__ == "__main__":
+    asyncio.run(main())
+a   
