@@ -17,7 +17,8 @@ DESK = {
     "start_bank": 100.0, "bank": 100.0, "daily_start": 100.0,
     "day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     "max_pos": 3, "size_pct": 0.20, "daily_limit": -20.0,
-    "min_liq": 6000.0, "min_age": 3.0,
+    "pump_min_liq": 5000.0, "pump_min_age": 3.0,
+    "dex_min_liq": 15000.0, "dex_min_age": 10.0,
     "tp1": 60.0, "tp2": 150.0, "trail": 25.0, "sl": -30.0, "time_hrs": 6.0
 }
 
@@ -48,36 +49,35 @@ def get_sol_usd():
     except Exception:
         return 150.0
 
-def run_killer(mint, d, age_min, sol_usd):
-    mcap_sol = float(d.get("marketCapSol", 0))
-    liq_usd = (mcap_sol * 0.35) * sol_usd
-    dev_pct = (float(d.get("initialBuy", 0)) / 85.0) * 100
-    if age_min < DESK["min_age"]:
-        return False, f"Rule 7: age {age_min:.1f}m"
-    if liq_usd < DESK["min_liq"]:
-        return False, f"Rule 1: liq ${liq_usd:,.0f}"
+def run_killer(mint, source, liq_usd, age_min, dev_pct=0.0):
+    min_liq = DESK["dex_min_liq"] if source == "DEX" else DESK["pump_min_liq"]
+    min_age = DESK["dex_min_age"] if source == "DEX" else DESK["pump_min_age"]
+    if age_min < min_age:
+        return False, f"Rule 7: age {age_min:.1f}m < {min_age}m"
+    if liq_usd < min_liq:
+        return False, f"Rule 1: liq ${liq_usd:,.0f} < ${min_liq:,.0f}"
     if dev_pct >= 5.0:
-        return False, f"Rule 4: dev {dev_pct:.1f}%"
+        return False, f"Rule 4: dev {dev_pct:.1f}% >= 5%"
     try:
         rug = requests.get(f"https://rugcheck.xyz{mint}/report/summary", timeout=4).json()
         if not rug or "score" not in rug:
-            return False, "Missing data (DEAD)"
+            return False, "Missing rug data (DEAD)"
         if rug.get("score", 1000) > 500:
             return False, f"Rule 5: score {rug.get('score')}"
         top10 = sum(h.get("pct", 0) for h in rug.get("topHolders", [])[:10])
         if top10 >= 30.0:
-            return False, f"Rule 3: top10 {top10:.1f}%"
+            return False, f"Rule 3: top10 {top10:.1f}% >= 30%"
     except Exception:
-        return False, "Missing rug data (DEAD)"
+        return False, "RugCheck API fail (DEAD)"
     return True, "PASS"
 
-def run_scorer(sym, mcap_usd, liq_usd, pos_usd, buys, sells, age_min):
+def run_scorer(sym, source, mcap_usd, liq_usd, pos_usd, buys, sells, age_min):
     if not ai:
         return {"score": 0, "A": 0, "B": 0, "C": 0, "D": 0, "weakest": "No API key"}
     q = (
-        f"Score token 1-10 using ONLY data. Never use gem, bullish, moon, promising. "
-        f"Ticker={sym}, Age={age_min:.1f}m, MCap=${mcap_usd:,.0f}, Liq=${liq_usd:,.0f}, Size=${pos_usd:.2f}, Buys={buys}, Sells={sells}. "
-        f"Checks (0-2.5 each): A=organic flow, B=MCap<$45k, C=Size<2% of Liq, D=Buys>Sells. "
+        f"Score Solana token 1-10 using ONLY data. Never use gem, bullish, moon, promising. "
+        f"Source={source}, Ticker={sym}, Age={age_min:.1f}m, MCap=${mcap_usd:,.0f}, Liq=${liq_usd:,.0f}, Size=${pos_usd:.2f}, Buys={buys}, Sells={sells}. "
+        f"Checks (0-2.5 each): A=organic flow, B=not late (MCap<$80k), C=Size<2% of Liq, D=Buys>Sells. "
         f'Return JSON: {{"score":0.0,"A":0.0,"B":0.0,"C":0.0,"D":0.0,"weakest":"short"}}'
     )
     try:
@@ -91,11 +91,9 @@ def entry_check(score_res):
     low = min(float(score_res.get(k, 0)) for k in ["A", "B", "C", "D"])
     pos_usd = DESK["bank"] * DESK["size_pct"]
     if today_pnl() <= DESK["daily_limit"]:
-        return False, pos_usd, "NO: Daily -20% limit hit"
+        return False, pos_usd, "NO: Daily -20% limit"
     if len(positions) >= DESK["max_pos"]:
         return False, pos_usd, "NO: Max 3 positions"
     if sc < 7.0 or low <= 0.0:
         return False, pos_usd, f"NO: Score {sc}/10 (low {low})"
     return True, pos_usd, f"YES: Score {sc}/10 | Size ${pos_usd:.2f}"
-
-    
