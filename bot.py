@@ -177,7 +177,7 @@ async def dex_and_timer_loop():
                     if not ok:
                         LOG["killed"].append({"sym": w["sym"], "rsn": rsn})
                         continue
-                                         watchlist.pop(mint, None)
+                    watchlist.pop(mint, None)
                     ok, rsn = await asyncio.to_thread(run_killer, mint, w["src"], w["liq_usd"], age_min, w["dev"])
                     if not ok:
                         LOG["killed"].append({"sym": w["sym"], "rsn": rsn})
@@ -216,5 +216,4 @@ async def main():
     await asyncio.gather(web_server(), tg_cmd(), pump_stream(), dex_and_timer_loop())
 
 if __name__ == "__main__":
-    asyncio.run(main())
-a   
+    asyncio.run(main())  
