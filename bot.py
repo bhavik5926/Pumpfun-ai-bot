@@ -11,8 +11,8 @@ from solders.transaction import VersionedTransaction
 
 # Dono naam support karega (GEMINI_API_KEY ya GOOGLE_API_KEY)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("9029019542:AAF049dA7lgUFZ-AVh-AdDZAiphI2HYelX0")
-TELEGRAM_CHAT_ID = str(os.getenv("8466057689", ""))
+TELEGRAM_BOT_TOKEN = "9029019542:AAF049dA7lgUFZ-AVh-AdDZAiphI2HYelX0"
+TELEGRAM_CHAT_ID = "8466057689"
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
