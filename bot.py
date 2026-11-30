@@ -1,200 +1,227 @@
 import asyncio
 import json
 import os
+import time
 import requests
 import websockets
 import base58
+from datetime import datetime, timezone
 from google import genai
 from google.genai import types
 from solders.keypair import Keypair
 from solders.transaction import VersionedTransaction
 
+# --- ENVIRONMENT VARIABLES ---
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-TELEGRAM_BOT_TOKEN = "9029019542:AAF049dA7lgUFZ-AVh-AdDZAiphI2HYelX0"
-TELEGRAM_CHAT_ID = "8466057689"
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YAHAN_APNA_TG_TOKEN_PASTE_KAREIN")
+TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "8466057689"))
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
-TG_BASE = "https://api.telegram.org/" + "bot" + TELEGRAM_BOT_TOKEN
+TG_BASE = "https://telegram.org" + "bot" + TELEGRAM_BOT_TOKEN
 
-CONFIG = {
-    "paper": True, "running": True, "amount": 0.05,
-    "tp": 100.0, "sl": -25.0, "trail": 15.0
+# --- TRADING DESK HARD RULES ($100 BANK) ---
+DESK = {
+    "paper": True,
+    "running": True,
+    "start_bank": 100.0,
+    "bank": 100.0,
+    "daily_start_bank": 100.0,
+    "last_reset_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    "max_positions": 3,
+    "pos_size_pct": 0.20,      # Fixed 20% of bank per trade
+    "daily_loss_limit": -20.0, # -20% daily limit -> halt until tomorrow
+    "min_liq_usd": 6000.0,     # Pump.fun bonding curve adjusted liquidity
+    "min_age_min": 3.0,        # Pump.fun adjusted age (3 mins)
+    "tp1_pct": 60.0,           # Sell 50% at +60%, move SL to entry
+    "tp2_pct": 150.0,          # Sell rest at +150%
+    "trail_drop_pct": 25.0,    # Or 25% drop from high
+    "hard_sl_pct": -30.0,      # Hard stop -30% from entry
+    "time_stop_hrs": 6.0       # Flat (+/-10%) after 6 hours -> close
 }
-DEMO = {"start": 10.0, "bal": 10.0, "w": 0, "l": 0}
+
+# --- DESK LOGS FOR REVIEWER ---
+DESK_LOG = {
+    "scanned": 0,
+    "killed": [],   # [{"sym": str, "reason": str, "mint": str}]
+    "skipped": [],  # [{"sym": str, "score": float, "mint": str}]
+    "closed": []    # [{"sym": str, "pnl_usd": float, "pnl_pct": float, "reason": str}]
+}
 
 ai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-trades = {}
+open_positions = {} # {mint: dict}
+watchlist = {}      # {mint: {"sym": str, "created": float, "buys": int, "sells": int}}
 kp = Keypair.from_bytes(base58.b58decode(SOLANA_PRIVATE_KEY)) if SOLANA_PRIVATE_KEY else None
 
+# --- RENDER WEB SERVER ---
 async def web_server():
     async def handle(reader, writer):
         await reader.read(1024)
-        response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nBot is Running"
-        writer.write(response)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\nDesk is Active")
         await writer.drain()
         writer.close()
         await writer.wait_closed()
-
     port = int(os.environ.get("PORT", 10000))
     server = await asyncio.start_server(handle, "0.0.0.0", port)
     async with server:
         await server.serve_forever()
 
 def tg(msg):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("MISSING TG TOKEN OR CHAT ID!")
+    if not TELEGRAM_BOT_TOKEN or "YAHAN_APNA" in TELEGRAM_BOT_TOKEN:
+        print(msg)
         return
     try:
-        r = requests.post(
-            TG_BASE + "/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
-            timeout=5
-        )
-        print("TG API Response:", r.status_code, r.text)
+        requests.post(TG_BASE + "/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
     except Exception as e:
-        print("TG Send Error:", e)
+        print("TG Error:", e)
 
-async def tg_cmd():
-    uid = 0
-    url = TG_BASE + "/getUpdates"
-    while True:
-        try:
-            res = await asyncio.to_thread(requests.get, url, params={"offset": uid + 1, "timeout": 10}, timeout=15)
-            for u in res.json().get("result", []):
-                uid = u["update_id"]
-                m = u.get("message", {})
-                if str(m.get("chat", {}).get("id")) != TELEGRAM_CHAT_ID:
-                    continue
-                t = m.get("text", "").strip().split()
-                if not t:
-                    continue
-                c = t[0].lower()
-                if c == "/status":
-                    tg(f"Run:{CONFIG['running']} | Paper:{CONFIG['paper']} | Amt:{CONFIG['amount']} | TP:+{CONFIG['tp']}% | SL:{CONFIG['sl']}% | Open:{len(trades)}")
-                elif c == "/pnl":
-                    tg(f"Bal: {DEMO['bal']:.4f} SOL (Net: {DEMO['bal']-10:+.4f}) | W:{DEMO['w']} L:{DEMO['l']}")
-                elif c == "/resetdemo":
-                    DEMO.update({"bal": 10.0, "w": 0, "l": 0})
-                    trades.clear()
-                    tg("Demo reset to 10.0 SOL")
-                elif c == "/tp" and len(t) > 1:
-                    CONFIG["tp"] = float(t[1])
-                    tg(f"TP set to +{CONFIG['tp']}%")
-                elif c == "/sl" and len(t) > 1:
-                    CONFIG["sl"] = -abs(float(t[1]))
-                    tg(f"SL set to {CONFIG['sl']}%")
-                elif c == "/amount" and len(t) > 1:
-                    CONFIG["amount"] = float(t[1])
-                    tg(f"Amount set to {CONFIG['amount']} SOL")
-                elif c == "/mode" and len(t) > 1:
-                    CONFIG["paper"] = (t[1].lower() != "live")
-                    tg(f"Paper Mode: {CONFIG['paper']}")
-                elif c == "/stop":
-                    CONFIG["running"] = False
-                    tg("Bot Paused")
-                elif c == "/start":
-                    CONFIG["running"] = True
-                    tg("Bot Running")
-                elif c == "/sellall":
-                    for mint in list(trades.keys()):
-                        await trade_exec("sell", mint, trades[mint]["sym"], trades[mint]["entry"], "SellAll")
-        except Exception:
-            await asyncio.sleep(3)
-        await asyncio.sleep(1)
+def check_daily_reset():
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if DESK["last_reset_day"] != today:
+        DESK["last_reset_day"] = today
+        DESK["daily_start_bank"] = DESK["bank"]
+        DESK_LOG["scanned"] = 0
+        DESK_LOG["killed"].clear()
+        DESK_LOG["skipped"].clear()
+        DESK_LOG["closed"].clear()
 
+def get_today_pnl_pct():
+    check_daily_reset()
+    return ((DESK["bank"] - DESK["daily_start_bank"]) / DESK["daily_start_bank"]) * 100
+
+def get_sol_price_usd():
+    try:
+        r = requests.get("https://dexscreener.com", timeout=3).json()
+        return float(r["pairs"][0]["priceUsd"])
+    except Exception:
+        return 150.0 # Fallback SOL price
+
+# --- ROLE 1 & 2: KILLER (Hard Rejection Rules) ---
+def run_killer(mint, d, age_min, sol_usd):
+    mcap_sol = float(d.get("marketCapSol", 0))
+    # Pump.fun virtual liquidity is roughly proportional to bonding curve SOL
+    est_liq_usd = (mcap_sol * 0.35) * sol_usd
+    dev_buy_sol = float(d.get("initialBuy", 0))
+    dev_pct = (dev_buy_sol / 85.0) * 100 if dev_buy_sol > 0 else 0
+
+    if age_min < DESK["min_age_min"]:
+        return False, f"Rule 7: age {age_min:.1f}m < {DESK['min_age_min']}m"
+    if est_liq_usd < DESK["min_liq_usd"]:
+        return False, f"Rule 1: liq ${est_liq_usd:,.0f} < ${DESK['min_liq_usd']:,.0f}"
+    if dev_pct >= 5.0:
+        return False, f"Rule 4: dev holds {dev_pct:.1f}% >= 5%"
+
+    try:
+        rug = requests.get(f"https://rugcheck.xyz{mint}/report/summary", timeout=4).json()
+        if not rug or "score" not in rug:
+            return False, "Missing RugCheck data (DEAD)"
+        if rug.get("score", 1000) > 500:
+            return False, f"Rule 5: contract/risk score {rug.get('score')}"
+        top10 = sum(h.get("pct", 0) for h in rug.get("topHolders", [])[:10])
+        if top10 >= 30.0:
+            return False, f"Rule 3: top 10 own {top10:.1f}% >= 30%"
+    except Exception:
+        return False, "Missing on-chain safety data (DEAD)"
+
+    return True, "PASS"
+
+# --- ROLE 3: SCORER (Gemini AI Strict 1-10 Scoring) ---
+def run_scorer(sym, mcap_usd, liq_usd, pos_usd, buys, sells, age_min):
+    if not ai:
+        return {"score": 0, "A": 0, "B": 0, "C": 0, "D": 0, "weakest": "AI key missing"}
+
+    prompt = f"""
+    You are SCORER. Score this token 1-10 using ONLY the data below. Never use "gem", "bullish", "moon", "promising".
+    Data: Ticker={sym}, Age={age_min:.1f}min, MCap=${mcap_usd:,.0f}, Liq=${liq_usd:,.0f}, PositionSize=${pos_usd:.2f}, Buys={buys}, Sells={sells}.
+    Four checks (0-2.5 each):
+    A) organic: buys/sells ratio shows broad participation
+    B) not late: MCap under $45,000
+    C) exit room: PositionSize (${pos_usd:.2f}) is under 2% of Liq (${liq_usd:,.0f})
+    D) flow: Buys ({buys}) > Sells ({sells})
+    Return ONLY JSON: {{"score": 0.0, "A": 0.0, "B": 0.0, "C": 0.0, "D": 0.0, "weakest": "one short line on weakest check"}}
+    """
+    try:
+        r = ai.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json")
+        )
+        return json.loads(r.text)
+    except Exception:
+        return {"score": 0, "A": 0, "B": 0, "C": 0, "D": 0, "weakest": "AI error"}
+
+# --- ROLE 4: ENTRY CHECK (Strict Rule Gatekeeper) ---
+def run_entry_check(sym, score_data):
+    score = float(score_data.get("score", 0))
+    checks = [float(score_data.get(k, 0)) for k in ["A", "B", "C", "D"]]
+    lowest = min(checks)
+    today_pnl = get_today_pnl_pct()
+    pos_usd = DESK["bank"] * DESK["pos_size_pct"]
+
+    if today_pnl <= DESK["daily_loss_limit"]:
+        return False, pos_usd, f"NO: Daily loss limit hit ({today_pnl:.1f}% <= -20%). Halted until tomorrow."
+    if len(open_positions) >= DESK["max_positions"]:
+        return False, pos_usd, f"NO: Max {DESK['max_positions']} open positions reached."
+    if score < 7.0:
+        return False, pos_usd, f"NO: Score {score}/10 < 7.0."
+    if lowest <= 0.0:
+        return False, pos_usd, f"NO: At least one check scored 0 ({score_data.get('weakest')})."
+
+    return True, pos_usd, f"YES: Score {score}/10, lowest {lowest}, size ${pos_usd:.2f} (20% bank)."
+
+# --- EXECUTION (PAPER & REAL) ---
 def send_tx(tx_bytes):
     enc = base58.b58encode(tx_bytes).decode("utf-8")
     r = requests.post(RPC_URL, json={"jsonrpc": "2.0", "id": 1, "method": "sendTransaction", "params": [enc, {"skipPreflight": True}]}, timeout=10).json()
     return r["result"]
 
-async def trade_exec(act, mint, sym, mcap, rsn=""):
-    amt = CONFIG["amount"]
-    if CONFIG["paper"]:
-        if act == "buy":
-            if DEMO["bal"] < amt:
+async def execute_order(action, mint, sym, mcap_sol, usd_amount, sell_pct=100, reason=""):
+    sol_usd = get_sol_price_usd()
+    sol_amount = usd_amount / sol_usd
+
+    if DESK["paper"]:
+        if action == "buy":
+            if DESK["bank"] < usd_amount:
                 return False
-            DEMO["bal"] -= amt
-            trades[mint] = {"sym": sym, "entry": mcap, "peak": mcap, "inv": amt}
-            tg(f"[PAPER BUY] {sym} | Bal: {DEMO['bal']:.3f} SOL | {rsn}")
-        elif act == "sell" and mint in trades:
-            tr = trades.pop(mint)
-            pnl = ((mcap - tr["entry"]) / tr["entry"]) * 100 if mcap > 0 else 0
-            ret = tr["inv"] * (1 + pnl / 100)
-            DEMO["bal"] += ret
-            DEMO["w" if ret >= tr["inv"] else "l"] += 1
-            tg(f"[PAPER SELL] {sym} | PnL: {pnl:+.1f}% | Bal: {DEMO['bal']:.3f} SOL | {rsn}")
+            DESK["bank"] -= usd_amount
+            open_positions[mint] = {
+                "sym": sym, "entry_mcap": mcap_sol, "high_mcap": mcap_sol,
+                "invested_usd": usd_amount, "rem_usd": usd_amount,
+                "tp1_done": False, "sl_pct": DESK["hard_sl_pct"], "opened_at": time.time()
+            }
+            tg(f"ENTRY [PAPER BUY] | {sym}\nSize: ${usd_amount:.2f} ({sol_amount:.3f} SOL)\nBank Left: ${DESK['bank']:.2f}\n{reason}")
+        elif action == "sell" and mint in open_positions:
+            pos = open_positions[mint]
+            pnl_pct = ((mcap_sol - pos["entry_mcap"]) / pos["entry_mcap"]) * 100 if mcap_sol > 0 else 0
+            sell_fraction = sell_pct / 100.0
+            portion_cost = pos["rem_usd"] * sell_fraction
+            returned_usd = portion_cost * (1 + pnl_pct / 100.0)
+            profit_usd = returned_usd - portion_cost
+
+            DESK["bank"] += returned_usd
+            pos["rem_usd"] -= portion_cost
+
+            if sell_pct >= 100 or pos["rem_usd"] <= 0.01:
+                open_positions.pop(mint, None)
+                DESK_LOG["closed"].append({"sym": sym, "pnl_usd": profit_usd, "pnl_pct": pnl_pct, "reason": reason})
+
+            tg(f"EXIT REPORT | {sym} | SELL {sell_pct}% | MCap {mcap_sol:.1f} SOL | P&L: ${profit_usd:+.2f} ({pnl_pct:+.1f}%)\nReason: {reason} | Bank: ${DESK['bank']:.2f}")
         return True
 
+    # REAL SOLANA EXECUTION
     if not kp:
+        tg("Real trade blocked: SOLANA_PRIVATE_KEY missing.")
         return False
     try:
-        p = {"publicKey": str(kp.pubkey()), "action": act, "mint": mint, "amount": amt if act == "buy" else "100%",
-             "denominatedInSol": "true" if act == "buy" else "false", "slippage": 15, "priorityFee": 0.0005, "pool": "pump"}
+        p = {
+            "publicKey": str(kp.pubkey()), "action": action, "mint": mint,
+            "amount": round(sol_amount, 4) if action == "buy" else f"{sell_pct}%",
+            "denominatedInSol": "true" if action == "buy" else "false",
+            "slippage": 15, "priorityFee": 0.0005, "pool": "pump"
+        }
         res = await asyncio.to_thread(requests.post, "https://pumpportal.fun", json=p, timeout=10)
         if res.status_code == 200:
             tx = VersionedTransaction.from_bytes(res.content)
             stx = VersionedTransaction(tx.message, [kp])
             sig = await asyncio.to_thread(send_tx, bytes(stx))
-            if act == "buy":
-                trades[mint] = {"sym": sym, "entry": mcap, "peak": mcap, "inv": amt}
-                tg(f"[REAL BUY] {sym} | https://solscan.io{sig}")
-            else:
-                trades.pop(mint, None)
-                tg(f"[REAL SELL] {sym} | {rsn} | https://solscan.io{sig}")
-            return True
-    except Exception as e:
-        tg(f"Tx Error: {e}")
-    return False
-
-def ai_check(d):
-    if not ai:
-        return {"action": "SKIP", "conf": 0, "reason": "No API Key"}
-    try:
-        rug = requests.get(f"https://rugcheck.xyz{d.get('mint')}/report/summary", timeout=4).json()
-        if rug.get("score", 1000) > 500:
-            return {"action": "SKIP", "conf": 0, "reason": "Rug Risk"}
-    except Exception:
-        return {"action": "SKIP", "conf": 0, "reason": "Rug Fail"}
-
-    q = f"Analyze Pump.fun token: {d.get('name')} ({d.get('symbol')}), MCap:{d.get('marketCapSol')}, DevBuy:{d.get('initialBuy')}. Skip if DevBuy>4. Reply JSON: {{\"action\":\"BUY\" or \"SKIP\", \"conf\":0-100, \"reason\":\"short\"}}"
-    try:
-        r = ai.models.generate_content(model="gemini-2.5-flash", contents=q, config=types.GenerateContentConfig(response_mime_type="application/json"))
-        return json.loads(r.text)
-    except Exception:
-        return {"action": "SKIP", "conf": 0, "reason": "AI Err"}
-
-async def stream():
-    status = "AI Ready" if ai else "WARNING: GEMINI_API_KEY Missing in Render!"
-    tg(f"Bot Online! ({status}) | Demo: 10.0 SOL | Commands: /pnl /status /tp /sl /resetdemo")
-    async with websockets.connect("wss://pumpportal.fun/api/data") as ws:
-        await ws.send(json.dumps({"method": "subscribeNewToken"}))
-        while True:
-            try:
-                d = json.loads(await ws.recv())
-                tx, mint = d.get("txType"), d.get("mint")
-                if tx == "create" and CONFIG["running"] and len(trades) < 3:
-                    dec = await asyncio.to_thread(ai_check, d)
-                    if dec.get("action") == "BUY" and dec.get("conf", 0) >= 75:
-                        if await trade_exec("buy", mint, d.get("symbol"), float(d.get("marketCapSol", 30)), dec.get("reason", "")):
-                            await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
-                    await asyncio.sleep(4)
-                elif tx in ["buy", "sell"] and mint in trades:
-                    mc = float(d.get("marketCapSol", 0))
-                    if mc <= 0:
-                        continue
-                    tr = trades[mint]
-                    tr["peak"] = max(tr["peak"], mc)
-                    pnl = ((mc - tr["entry"]) / tr["entry"]) * 100
-                    drop = ((tr["peak"] - mc) / tr["peak"]) * 100
-                    if pnl >= CONFIG["tp"] or pnl <= CONFIG["sl"] or (pnl > 20 and drop >= CONFIG["trail"]):
-                        await trade_exec("sell", mint, tr["sym"], mc, f"Exit {pnl:+.1f}%")
-                        await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": [mint]}))
-            except Exception:
-                await asyncio.sleep(2)
-
-async def main():
-    await asyncio.gather(web_server(), tg_cmd(), stream())
-
-if __name__ == "__main__":
-    asyncio.run(main())
+w
