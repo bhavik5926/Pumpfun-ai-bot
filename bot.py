@@ -44,18 +44,15 @@ def tg(msg):
         print("MISSING TG TOKEN OR CHAT ID!")
         return
     try:
-        r = requests.post(
-            f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg},
-            timeout=5
-        )
+        r = requests.post(TG_BASE + "/sendMessage", json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=5)
+        TG_BASE = "https://telegram.org" + "bot" + TELEGRAM_BOT_TOKEN
         print("TG API Response:", r.status_code, r.text)
     except Exception as e:
         print("TG Send Error:", e)
 
 async def tg_cmd():
     uid = 0
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/getUpdates"
+    url = TG_BASE + "/getUpdates"
     while True:
         try:
             res = await asyncio.to_thread(requests.get, url, params={"offset": uid + 1, "timeout": 10}, timeout=15)
