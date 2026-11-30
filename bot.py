@@ -77,7 +77,6 @@ async def tg_cmd():
                 arg = parts[1].strip() if len(parts) > 1 else ""
                 if cmd in ["/status", "/pnl"]:
 
-                if cmd == "/status":
                     tg(f"Bank: ${DESK['bank']:.2f} ({today_pnl():+.1f}%) | Pos: {len(positions)}/3 | Paper: {DESK['paper']} | Run: {DESK['running']}")
                 elif cmd == "/review":
                     w = sum(1 for c in LOG["closed"] if c["pnl"] >= 0)
