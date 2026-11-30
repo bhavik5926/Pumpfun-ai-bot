@@ -9,9 +9,10 @@ from google.genai import types
 from solders.keypair import Keypair
 from solders.transaction import VersionedTransaction
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+# Dono naam support karega (GEMINI_API_KEY ya GOOGLE_API_KEY)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID"))
+TELEGRAM_CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", ""))
 SOLANA_PRIVATE_KEY = os.getenv("SOLANA_PRIVATE_KEY")
 RPC_URL = os.getenv("RPC_URL", "https://solana.com")
 
@@ -21,11 +22,10 @@ CONFIG = {
 }
 DEMO = {"start": 10.0, "bal": 10.0, "w": 0, "l": 0}
 
-ai = genai.Client(api_key=GEMINI_API_KEY)
+ai = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 trades = {}
 kp = Keypair.from_bytes(base58.b58decode(SOLANA_PRIVATE_KEY)) if SOLANA_PRIVATE_KEY else None
 
-# --- RENDER FREE WEB SERVICE PORT SERVER (UptimeRobot Support) ---
 async def web_server():
     async def handle(reader, writer):
         await reader.read(1024)
@@ -62,7 +62,7 @@ async def tg_cmd():
                 t = m.get("text", "").strip().split()
                 if not t:
                     continue
-                c = t[0].lower()
+                c = t.lower()
                 if c == "/status":
                     tg(f"Run:{CONFIG['running']} | Paper:{CONFIG['paper']} | Amt:{CONFIG['amount']} | TP:+{CONFIG['tp']}% | SL:{CONFIG['sl']}% | Open:{len(trades)}")
                 elif c == "/pnl":
@@ -72,16 +72,16 @@ async def tg_cmd():
                     trades.clear()
                     tg("Demo reset to 10.0 SOL")
                 elif c == "/tp" and len(t) > 1:
-                    CONFIG["tp"] = float(t[1])
+                    CONFIG["tp"] = float(t)
                     tg(f"TP set to +{CONFIG['tp']}%")
                 elif c == "/sl" and len(t) > 1:
-                    CONFIG["sl"] = -abs(float(t[1]))
+                    CONFIG["sl"] = -abs(float(t))
                     tg(f"SL set to {CONFIG['sl']}%")
                 elif c == "/amount" and len(t) > 1:
-                    CONFIG["amount"] = float(t[1])
+                    CONFIG["amount"] = float(t)
                     tg(f"Amount set to {CONFIG['amount']} SOL")
                 elif c == "/mode" and len(t) > 1:
-                    CONFIG["paper"] = (t[1].lower() != "live")
+                    CONFIG["paper"] = (t.lower() != "live")
                     tg(f"Paper Mode: {CONFIG['paper']}")
                 elif c == "/stop":
                     CONFIG["running"] = False
@@ -141,6 +141,8 @@ async def trade_exec(act, mint, sym, mcap, rsn=""):
     return False
 
 def ai_check(d):
+    if not ai:
+        return {"action": "SKIP", "conf": 0, "reason": "No API Key"}
     try:
         rug = requests.get(f"https://rugcheck.xyz{d.get('mint')}/report/summary", timeout=4).json()
         if rug.get("score", 1000) > 500:
@@ -156,7 +158,8 @@ def ai_check(d):
         return {"action": "SKIP", "conf": 0, "reason": "AI Err"}
 
 async def stream():
-    tg("Free Gemini AI Bot Online! Demo: 10.0 SOL | Commands: /pnl /status /tp /sl /resetdemo")
+    status = "AI Ready" if ai else "WARNING: GEMINI_API_KEY Missing in Render!"
+    tg(f"Bot Online! ({status}) | Demo: 10.0 SOL | Commands: /pnl /status /tp /sl /resetdemo")
     async with websockets.connect("wss://pumpportal.fun/api/data") as ws:
         await ws.send(json.dumps({"method": "subscribeNewToken"}))
         while True:
@@ -188,3 +191,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+w
