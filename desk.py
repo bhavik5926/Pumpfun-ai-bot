@@ -17,7 +17,7 @@ DESK = {
     "start_bank": 100.0, "bank": 100.0, "daily_start": 100.0,
     "day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     "max_pos": 3, "size_pct": 0.20, "daily_limit": -20.0,
-    "pump_min_liq": 5000.0, "pump_min_age": 3.0,
+    "pump_min_liq": 3500.0, "pump_min_age": 3.0,
     "dex_min_liq": 15000.0, "dex_min_age": 10.0,
     "tp1": 60.0, "tp2": 150.0, "trail": 25.0, "sl": -30.0, "time_hrs": 6.0
 }
@@ -94,6 +94,6 @@ def entry_check(score_res):
         return False, pos_usd, "NO: Daily -20% limit"
     if len(positions) >= DESK["max_pos"]:
         return False, pos_usd, "NO: Max 3 positions"
-    if sc < 7.0 or low <= 0.0:
+    if sc < 6.5 or low <= 0.0:
         return False, pos_usd, f"NO: Score {sc}/10 (low {low})"
     return True, pos_usd, f"YES: Score {sc}/10 | Size ${pos_usd:.2f}"
