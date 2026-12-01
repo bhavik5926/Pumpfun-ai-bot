@@ -295,10 +295,11 @@ async def dex_and_timer_loop():
             if DESK["running"]:
                 # A) Fetch latest Solana tokens from DexScreener
                 res = await asyncio.to_thread(
-                    requests.get,
-                    "[https://api.dexscreener.com/token-profiles/latest/v1](https://api.dexscreener.com/token-profiles/latest/v1)",
-                    timeout=6,
-                )
+    requests.get,
+    "https://api.dexscreener.com/token-profiles/latest/v1",
+    timeout=6,
+)
+
                 if res.status_code == 200 and isinstance(res.json(), list):
                     sol_tokens = []
                     for x in res.json():
