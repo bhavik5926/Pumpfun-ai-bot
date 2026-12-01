@@ -79,8 +79,8 @@ async def tg_cmd_loop():
             resp = await asyncio.to_thread(
                 requests.get,
                 f"{base_url}/getUpdates",
-                params={"offset": tg_offset, "timeout": 15},
-                timeout=25,
+                params={"offset": tg_offset, "timeout": 10},
+                timeout=20,
             )
             if resp.status_code == 409:
                 await asyncio.sleep(12)
