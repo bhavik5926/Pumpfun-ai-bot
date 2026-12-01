@@ -312,7 +312,7 @@ async def dex_and_timer_loop():
                     if sol_tokens:
                         p_res = await asyncio.to_thread(
                             requests.get,
-                            f"[https://api.dexscreener.com/latest/dex/tokens/](https://api.dexscreener.com/latest/dex/tokens/){','.join(sol_tokens)}",
+                            f"https://api.dexscreener.com/latest/dex/tokens/(https://api.dexscreener.com/latest/dex/tokens/){','.join(sol_tokens)}",
                             timeout=6,
                         )
                         if p_res.status_code == 200:
@@ -388,7 +388,7 @@ async def dex_and_timer_loop():
                 try:
                     p_res = await asyncio.to_thread(
                         requests.get,
-                        f"[https://api.dexscreener.com/latest/dex/tokens/](https://api.dexscreener.com/latest/dex/tokens/){','.join(pos_mints)}",
+                        f"https://api.dexscreener.com/latest/dex/tokens/(https://api.dexscreener.com/latest/dex/tokens/){','.join(pos_mints)}",
                         timeout=6,
                     )
                     if p_res.status_code == 200:
