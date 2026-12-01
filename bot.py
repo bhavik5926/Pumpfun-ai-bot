@@ -71,7 +71,6 @@ async def tg_cmd_loop():
     global tg_offset
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
-        add_log("TELEGRAM_BOT_TOKEN missing; TG polling skipped.")
         return
 
     base_url = f"https://api.telegram.org/bot{token}"
@@ -83,15 +82,20 @@ async def tg_cmd_loop():
                 params={"offset": tg_offset, "timeout": 15},
                 timeout=25,
             )
+            if resp.status_code == 409:
+                await asyncio.sleep(12)
+                continue
+
             if not resp.ok:
-                add_log(f"TG getUpdates Error: {resp.status_code} {resp.text[:160]}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(6)
                 continue
 
             data = resp.json()
             if not data.get("ok"):
-                add_log(f"TG getUpdates Error: {data}")
-                await asyncio.sleep(5)
+                if data.get("error_code") == 409:
+                    await asyncio.sleep(12)
+                else:
+                    await asyncio.sleep(6)
                 continue
 
             for upd in data.get("result", []):
@@ -101,9 +105,8 @@ async def tg_cmd_loop():
                 cid = str((msg.get("chat") or {}).get("id", ""))
                 if txt:
                     handle_tg_command(txt, cid)
-        except Exception as e:
-            add_log(f"TG Loop Err: {e}")
-            await asyncio.sleep(4)
+        except Exception:
+            await asyncio.sleep(6)
 
 
 def add_to_watchlist(mint: str, symbol: str = ""):
@@ -120,9 +123,14 @@ async def pump_stream():
     sub_payload = json.dumps({"method": "subscribeNewToken"})
     while True:
         try:
-            async with websockets.connect(PUMP_WS_URL, ping_interval=20, ping_timeout=20) as ws:
+            async with websockets.connect(
+                PUMP_WS_URL,
+                ping_interval=20,
+                ping_timeout=20,
+                open_timeout=10,
+            ) as ws:
                 await ws.send(sub_payload)
-                add_log("Pump WS connected & subscribed.")
+                add_log("Pump WS connected.")
                 async for raw in ws:
                     if not DESK["run"]:
                         continue
@@ -132,11 +140,10 @@ async def pump_stream():
                         sym = payload.get("symbol") or ""
                         if mint:
                             add_to_watchlist(str(mint), str(sym))
-                    except Exception as e:
-                        add_log(f"WS Parse Err: {e}")
-        except Exception as e:
-            add_log(f"Pump WS Err: {e}")
-            await asyncio.sleep(4)
+                    except Exception:
+                        pass
+        except Exception:
+            await asyncio.sleep(30)
 
 
 def scan_dex_batch():
@@ -151,8 +158,8 @@ def scan_dex_batch():
                     if item.get("chainId") == "solana" and item.get("tokenAddress"):
                         add_to_watchlist(item["tokenAddress"], "")
                 mints = [item["mint"] for item in list(watchlist)[-15:]]
-        except Exception as e:
-            add_log(f"Dex Profiles Err: {e}")
+        except Exception:
+            pass
 
     if not mints:
         return 0
@@ -170,13 +177,14 @@ def scan_dex_batch():
                 if addr and addr not in seen_in_batch:
                     seen_in_batch.add(addr)
                     found += 1
-            DESK["scanned"] += len(seen_in_batch) if seen_in_batch else len(mints)
+            count_inc = len(seen_in_batch) if seen_in_batch else len(mints)
+            DESK["scanned"] += count_inc
             add_log(
-                f"Scanned +{len(seen_in_batch) if seen_in_batch else len(mints)} "
-                f"(Total Scan: {DESK['scanned']}, Watch: {len(watchlist)}, SOL: ${sol_usd:.2f})"
+                f"Scan +{count_inc} | Total: {DESK['scanned']} | "
+                f"Watch: {len(watchlist)} | SOL: ${sol_usd:.2f}"
             )
-    except Exception as e:
-        add_log(f"Dex Tokens Err: {e}")
+    except Exception:
+        pass
     return found
 
 
@@ -185,8 +193,8 @@ async def dex_and_timer_loop():
         try:
             if DESK["run"]:
                 await asyncio.to_thread(scan_dex_batch)
-        except Exception as e:
-            add_log(f"Timer Loop Err: {e}")
+        except Exception:
+            pass
         await asyncio.sleep(10)
 
 
