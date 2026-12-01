@@ -288,7 +288,7 @@ async def pump_stream():
 
 async def dex_and_timer_loop():
     load_state()
-    tg(f"Hybrid Desk Online v2! Bank: ${DESK'bank':.2f} | Commands: /status /review /tilt /resetbank")
+    tg(f"Hybrid Desk Online v2! Bank: ${DESK['bank']:.2f} | Commands: /status /review /tilt /resetbank")
     while True:
         try:
             now = time.time()
