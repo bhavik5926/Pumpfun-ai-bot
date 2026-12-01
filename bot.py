@@ -65,28 +65,23 @@ def handle_tg_command(text: str, chat_id: str):
 
     if cmd == "/status":
         tg(format_status(), chat_id)
-    elif cmd == "/review":
+        elif cmd == "/review":
+        killed = DESK.get("killed", 0)
+        skipped = DESK.get("skipped", 0)
+        wins = DESK.get("wins", 0)
+        losses = DESK.get("losses", 0)
+        pnl = today_pnl()
+        last_kill = DESK.get("last_kill") or "None"
         recent = "\n".join(LOG[-5:]) if LOG else "No recent logs"
-        tg(f"{format_status()}\n\nRecent:\n{recent}", chat_id)
-    elif cmd == "/start":
-        DESK["run"] = True
-        tg("Desk is running.", chat_id)
-    elif cmd == "/stop":
-        DESK["run"] = False
-        tg("Desk paused.", chat_id)
-    elif cmd == "/resetbank":
-        DESK["bank"] = 100.0
-        DESK["scanned"] = 0
-        positions.clear()
-        watchlist.clear()
-        seen_mints.clear()
-        tg(f"Reset done. {format_status()}", chat_id)
-    elif cmd == "/tilt":
-        DESK["tilt"] = round(DESK["tilt"] + 0.1, 2)
-        tg(f"Tilt updated: {DESK['tilt']}", chat_id)
-    elif cmd:
-        tg(f"Unknown cmd. {format_status()}", chat_id)
-
+        tg(
+            f"{format_status()}\n\n"
+            f"REVIEW\n"
+            f"Scanned:{DESK['scanned']} | Killed:{killed} | Skipped:{skipped} | "
+            f"Closed:{wins}W/{losses}L ({pnl:+.2f})\n"
+            f"Last Kill: {last_kill}\n\n"
+            f"Recent:\n{recent}",
+            chat_id,
+        )
 
 async def tg_cmd_loop():
     global tg_offset
