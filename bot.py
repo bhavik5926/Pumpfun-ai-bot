@@ -1,11 +1,13 @@
 import asyncio
 import json
 import os
+import threading
 import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base58
 import requests
 import websockets
-from collections import deque
 from solders.transaction import VersionedTransaction
 from desk import (
     DESK,
@@ -27,6 +29,25 @@ DEX_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens"
 watchlist = deque(maxlen=200)
 seen_mints = set()
 tg_offset = 0
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    add_log(f"Health server listening on 0.0.0.0:{port}")
 
 
 def format_status() -> str:
@@ -79,7 +100,7 @@ async def tg_cmd_loop():
             resp = await asyncio.to_thread(
                 requests.get,
                 f"{base_url}/getUpdates",
-                params={"offset": tg_offset, "timeout": 10},
+                params={"offset": tg_offset, "timeout": 15},
                 timeout=20,
             )
             if resp.status_code == 409:
@@ -199,6 +220,7 @@ async def dex_and_timer_loop():
 
 
 async def main():
+    start_health_server()
     tg(f"Hybrid Desk Online v2! Bank: ${DESK['bank']:.2f} | Commands: /status /review /tilt /resetbank")
     add_log("Hybrid Desk Online v2!")
     await asyncio.gather(
