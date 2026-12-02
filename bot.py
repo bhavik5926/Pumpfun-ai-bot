@@ -216,7 +216,8 @@ def handle_tg_command(text: str, chat_id: str):
             skipped = DESK.get("skipped", 0)
             wins = DESK.get("wins", 0)
             losses = DESK.get("losses", 0)
-            pnl = today_pnl()
+            raw_pnl = today_pnl() if callable(today_pnl) else today_pnl
+            pnl = float(raw_pnl or 0.0)
             last_kill = DESK.get("last_kill") or "None"
             recent = "\n".join(LOG[-5:]) if LOG else "No recent logs"
             closed_txt = format_closed_list(5)
@@ -232,6 +233,7 @@ def handle_tg_command(text: str, chat_id: str):
             )
         except Exception as e:
             tg(f"{format_status()}\nReview err: {e}", chat_id)
+
     elif cmd == "/start":
         DESK["run"] = True
         tg("Desk is running.", chat_id)
