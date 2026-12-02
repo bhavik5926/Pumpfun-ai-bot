@@ -22,6 +22,12 @@ from desk import (
     add_log,
 )
 
+try:
+    from marketing_agent import generate_marketing_drafts, send_telegram_html
+except Exception:
+    generate_marketing_drafts = None
+    send_telegram_html = None
+
 PUMP_WS_URL = "wss://pumpportal.fun/api/data"
 DEX_PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
 DEX_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens"
@@ -37,7 +43,9 @@ MAX_OPEN_POS = 3
 
 watchlist = deque(maxlen=200)
 seen_mints = set()
+open_positions = []
 closed_trades = []
+pending_mkt_draft = None
 tg_offset = 0
 
 DESK.setdefault("bank", 100.0)
@@ -71,12 +79,40 @@ def start_health_server():
     add_log(f"Health server listening on 0.0.0.0:{port}")
 
 
+def get_current_today_pnl() -> float:
+    try:
+        val = today_pnl() if callable(today_pnl) else today_pnl
+        return float(val or 0.0)
+    except Exception:
+        return 0.0
+
+
 def format_status() -> str:
     return (
-        f"Bank: ${DESK['bank']:.2f} | Pos: {len(positions)} | "
+        f"Bank: ${DESK['bank']:.2f} | Pos: {len(open_positions)} | "
         f"Watch: {len(watchlist)} | Scan: {DESK['scanned']} | "
         f"Paper: {DESK['paper']} | Run: {DESK['run']}"
     )
+
+
+def format_open_positions() -> str:
+    if not open_positions:
+        return "Running Trades: None"
+    now = time.time()
+    lines = [f"Running Trades ({len(open_positions)}):"]
+    for idx, pos in enumerate(open_positions, 1):
+        entry = pos["entry_price"]
+        cur = pos.get("last_price", entry)
+        size = pos["size_usd"]
+        pnl_pct = ((cur - entry) / entry * 100.0) if entry > 0 else 0.0
+        pnl_usd = size * (pnl_pct / 100.0)
+        age = int(now - pos.get("opened_ts", now))
+        lines.append(
+            f"{idx}. {pos['symbol']} | Size:${size:.2f} | "
+            f"In:${entry:.6f} -> Now:${cur:.6f} | "
+            f"Live PnL:{pnl_usd:+.2f}$ ({pnl_pct:+.1f}%) | {age}s"
+        )
+    return "\n".join(lines)
 
 
 def format_closed_list(limit: int = 10) -> str:
@@ -93,6 +129,7 @@ def format_closed_list(limit: int = 10) -> str:
 
 
 def record_closed_trade(pos: dict, exit_price: float, reason: str):
+    global today_pnl
     entry_price = pos["entry_price"]
     size_usd = pos["size_usd"]
     pnl_pct = ((exit_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
@@ -104,6 +141,12 @@ def record_closed_trade(pos: dict, exit_price: float, reason: str):
     else:
         DESK["losses"] = DESK.get("losses", 0) + 1
         DESK["last_kill"] = f"{pos['symbol']} ({pnl_usd:+.2f}$)"
+
+    if not callable(today_pnl):
+        try:
+            today_pnl = round(float(today_pnl or 0.0) + pnl_usd, 2)
+        except Exception:
+            pass
 
     ts_str = time.strftime("%H:%M:%S")
     trade_rec = {
@@ -126,13 +169,14 @@ def record_closed_trade(pos: dict, exit_price: float, reason: str):
 
 
 def evaluate_positions(price_map: dict):
-    if not positions:
+    if not open_positions:
         return
     now = time.time()
     still_open = []
-    for pos in positions:
+    for pos in open_positions:
         mint = pos["mint"]
-        cur_price = price_map.get(mint, pos["entry_price"])
+        cur_price = price_map.get(mint, pos.get("last_price", pos["entry_price"]))
+        pos["last_price"] = cur_price
         pnl_pct = (
             ((cur_price - pos["entry_price"]) / pos["entry_price"]) * 100.0
             if pos["entry_price"] > 0
@@ -150,25 +194,27 @@ def evaluate_positions(price_map: dict):
 
         if close_reason:
             record_closed_trade(pos, cur_price, close_reason)
+            tg(
+                f"CLOSED: {pos['symbol']} ({close_reason})\n"
+                f"In: ${pos['entry_price']:.6f} -> Out: ${cur_price:.6f}\n"
+                f"PnL: {pnl_pct:+.1f}% | Bank: ${DESK['bank']:.2f}"
+            )
         else:
             still_open.append(pos)
 
-    positions[:] = still_open
+    open_positions[:] = still_open
 
 
 def maybe_open_paper_trade(pair: dict):
     if not DESK.get("paper", True) or not DESK.get("run", True):
         return
-    if len(positions) >= MAX_OPEN_POS:
+    if len(open_positions) >= MAX_OPEN_POS:
         return
 
     base = pair.get("baseToken") or {}
     mint = str(base.get("address") or "")
     symbol = str(base.get("symbol") or (mint[:6] if mint else "TKN"))
-    if not mint:
-        return
-
-    if any(p.get("mint") == mint for p in positions):
+    if not mint or any(p.get("mint") == mint for p in open_positions):
         return
 
     try:
@@ -189,25 +235,31 @@ def maybe_open_paper_trade(pair: dict):
         return
 
     DESK["bank"] = round(DESK["bank"] - size_usd, 2)
-    positions.append(
+    open_positions.append(
         {
             "mint": mint,
             "symbol": symbol,
             "entry_price": price_usd,
+            "last_price": price_usd,
             "size_usd": size_usd,
             "opened_ts": time.time(),
         }
     )
-    add_log(f"Opened paper {symbol} @ ${price_usd:.6f} (${size_usd:.2f})")
+    msg = f"OPENED: {symbol} | Size: ${size_usd:.2f} @ ${price_usd:.6f}"
+    add_log(msg)
+    tg(msg)
 
 
 def handle_tg_command(text: str, chat_id: str):
+    global today_pnl, pending_mkt_draft
     if chat_id:
         DESK["last_chat_id"] = str(chat_id)
     cmd = (text or "").strip().split()[0].lower() if text else ""
 
     if cmd == "/status":
         tg(format_status(), chat_id)
+    elif cmd in ("/open", "/pos"):
+        tg(f"{format_status()}\n\n{format_open_positions()}", chat_id)
     elif cmd == "/closed":
         tg(format_closed_list(10), chat_id)
     elif cmd == "/review":
@@ -216,10 +268,10 @@ def handle_tg_command(text: str, chat_id: str):
             skipped = DESK.get("skipped", 0)
             wins = DESK.get("wins", 0)
             losses = DESK.get("losses", 0)
-            raw_pnl = today_pnl() if callable(today_pnl) else today_pnl
-            pnl = float(raw_pnl or 0.0)
+            pnl = get_current_today_pnl()
             last_kill = DESK.get("last_kill") or "None"
             recent = "\n".join(LOG[-5:]) if LOG else "No recent logs"
+            open_txt = format_open_positions()
             closed_txt = format_closed_list(5)
             tg(
                 f"{format_status()}\n\n"
@@ -227,13 +279,60 @@ def handle_tg_command(text: str, chat_id: str):
                 f"Scanned:{DESK['scanned']} | Killed:{killed} | Skipped:{skipped} | "
                 f"Closed:{wins}W/{losses}L ({pnl:+.2f})\n"
                 f"Last Kill: {last_kill}\n\n"
+                f"{open_txt}\n\n"
                 f"{closed_txt}\n\n"
                 f"Recent:\n{recent}",
                 chat_id,
             )
         except Exception as e:
             tg(f"{format_status()}\nReview err: {e}", chat_id)
-
+    elif cmd in ("/pnl", "/setpnl"):
+        parts = (text or "").strip().split()
+        if len(parts) < 2:
+            cur_pnl = get_current_today_pnl()
+            tg(f"Today PnL: {cur_pnl:+.2f} | {format_status()}", chat_id)
+            return
+        try:
+            val = float(parts[1].replace("$", "").strip())
+            if callable(today_pnl):
+                tg("today_pnl is callable; cannot overwrite directly.", chat_id)
+                return
+            today_pnl = round(val, 2)
+            DESK["today_pnl"] = today_pnl
+            tg(f"Today PnL updated to {today_pnl:+.2f} | {format_status()}", chat_id)
+        except ValueError:
+            tg("Usage: /pnl +12.50 or /pnl -4.20", chat_id)
+    elif cmd == "/mktdraft":
+        if generate_marketing_drafts is None:
+            tg("marketing_agent.py not found in project.", chat_id)
+            return
+        parts = (text or "").strip().split(maxsplit=1)
+        topic = parts[1].strip() if len(parts) > 1 else "RICKSHAW"
+        drafts = generate_marketing_drafts(topic=topic, style="street-funny")
+        pending_mkt_draft = drafts
+        tg(
+            "Draft Ready (Review Before Posting)\n\n"
+            f"X Post:\n{drafts['x']}\n\n"
+            f"Telegram Post:\n{drafts['telegram']}\n\n"
+            "Send /mktpost to publish to TG & get X copy.",
+            chat_id,
+        )
+    elif cmd == "/mktpost":
+        if not pending_mkt_draft:
+            tg("Pehle /mktdraft bhej kar draft banayein.", chat_id)
+            return
+        if send_telegram_html is None:
+            tg("send_telegram_html unavailable.", chat_id)
+            return
+        sent = send_telegram_html(pending_mkt_draft["telegram"], chat_id)
+        if sent:
+            tg(
+                "Telegram par post bhej diya gaya.\n\n"
+                f"X ke liye copy:\n{pending_mkt_draft['x']}",
+                chat_id,
+            )
+        else:
+            tg("Telegram post bhejne mein dikkat aayi.", chat_id)
     elif cmd == "/start":
         DESK["run"] = True
         tg("Desk is running.", chat_id)
@@ -247,7 +346,11 @@ def handle_tg_command(text: str, chat_id: str):
         DESK["losses"] = 0
         DESK["skipped"] = 0
         DESK["last_kill"] = None
-        positions.clear()
+        if not callable(today_pnl):
+            today_pnl = 0.0
+        if isinstance(positions, list):
+            positions.clear()
+        open_positions.clear()
         closed_trades.clear()
         watchlist.clear()
         seen_mints.clear()
@@ -406,7 +509,7 @@ async def main():
     start_health_server()
     tg(
         f"Hybrid Desk Online v2! Bank: ${DESK['bank']:.2f} | "
-        f"Commands: /status /closed /review /tilt /resetbank"
+        f"Commands: /status /open /closed /review /pnl /mktdraft /mktpost /resetbank"
     )
     add_log("Hybrid Desk Online v2!")
     await asyncio.gather(
