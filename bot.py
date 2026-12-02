@@ -21,24 +21,27 @@ from desk import (
     get_sol_usd,
     add_log,
 )
-
-try:
-    from marketing_agent import generate_marketing_drafts, send_telegram_html
-except Exception:
-    generate_marketing_drafts = None
-    send_telegram_html = None
+from marketing_agent import (
+    generate_marketing_drafts,
+    schedule_x_post,
+    list_x_schedule,
+    clear_x_schedule,
+    load_schedule,
+    save_schedule,
+    run_due_x_slots,
+)
 
 PUMP_WS_URL = "wss://pumpportal.fun/api/data"
-DEX_PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
-DEX_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens"
+DEX_PROFILES_URL = "[https://api.dexscreener.com/token-profiles/latest/v1](https://api.dexscreener.com/token-profiles/latest/v1)"
+DEX_TOKENS_URL = "[https://api.dexscreener.com/latest/dex/tokens](https://api.dexscreener.com/latest/dex/tokens)"
+GSHEET_WEBHOOK_URL = (os.getenv("GSHEET_WEBHOOK_URL") or "").strip()
 
-# Paper trade settings (easily tunable)
 PAPER_TRADE_SIZE_USD = 10.0
 MIN_LIQUIDITY_USD = 5000.0
 MIN_VOLUME_H1_USD = 2000.0
-TP_PCT = 15.0        # +15% take profit
-SL_PCT = -10.0       # -10% stop loss
-MAX_HOLD_SEC = 180   # max 3 minutes hold in paper test
+TP_PCT = 15.0
+SL_PCT = -10.0
+MAX_HOLD_SEC = 180
 MAX_OPEN_POS = 3
 
 watchlist = deque(maxlen=200)
@@ -47,6 +50,7 @@ open_positions = []
 closed_trades = []
 pending_mkt_draft = None
 tg_offset = 0
+last_sync_ts = 0.0
 
 DESK.setdefault("bank", 100.0)
 DESK.setdefault("scanned", 0)
@@ -85,6 +89,81 @@ def get_current_today_pnl() -> float:
         return float(val or 0.0)
     except Exception:
         return 0.0
+
+
+def sync_state_to_gsheet(force: bool = False):
+    global last_sync_ts
+    if not GSHEET_WEBHOOK_URL:
+        return
+    now = time.time()
+    if not force and (now - last_sync_ts) < 30:
+        return
+    last_sync_ts = now
+    payload = {
+        "ok": True,
+        "updated_ts": int(now),
+        "state": {
+            "bank": DESK.get("bank", 100.0),
+            "scanned": DESK.get("scanned", 0),
+            "wins": DESK.get("wins", 0),
+            "losses": DESK.get("losses", 0),
+            "killed": DESK.get("killed", 0),
+            "skipped": DESK.get("skipped", 0),
+            "last_kill": DESK.get("last_kill"),
+            "tilt": DESK.get("tilt", 0.0),
+            "today_pnl": get_current_today_pnl(),
+            "open_positions": open_positions,
+            "closed_trades": closed_trades[-100:],
+            "x_schedule": load_schedule(),
+        },
+    }
+    try:
+        requests.post(GSHEET_WEBHOOK_URL, json=payload, timeout=12)
+    except Exception:
+        pass
+
+
+def load_state_from_gsheet() -> bool:
+    global today_pnl
+    if not GSHEET_WEBHOOK_URL:
+        return False
+    try:
+        r = requests.get(GSHEET_WEBHOOK_URL, timeout=12)
+        if not r.ok:
+            return False
+        data = r.json()
+        st = data.get("state") if isinstance(data, dict) else None
+        if not st or not isinstance(st, dict):
+            return False
+
+        DESK["bank"] = float(st.get("bank", 100.0))
+        DESK["scanned"] = int(st.get("scanned", 0))
+        DESK["wins"] = int(st.get("wins", 0))
+        DESK["losses"] = int(st.get("losses", 0))
+        DESK["killed"] = int(st.get("killed", 0))
+        DESK["skipped"] = int(st.get("skipped", 0))
+        DESK["last_kill"] = st.get("last_kill")
+        DESK["tilt"] = float(st.get("tilt", 0.0))
+
+        if not callable(today_pnl):
+            today_pnl = round(float(st.get("today_pnl", 0.0)), 2)
+
+        loaded_open = st.get("open_positions")
+        if isinstance(loaded_open, list):
+            open_positions[:] = loaded_open
+
+        loaded_closed = st.get("closed_trades")
+        if isinstance(loaded_closed, list):
+            closed_trades[:] = loaded_closed[-100:]
+
+        loaded_sched = st.get("x_schedule")
+        if isinstance(loaded_sched, list):
+            save_schedule(loaded_sched)
+
+        add_log(f"State restored from GSheet | Scan: {DESK['scanned']} | Bank: ${DESK['bank']:.2f}")
+        return True
+    except Exception:
+        return False
 
 
 def format_status() -> str:
@@ -164,8 +243,7 @@ def record_closed_trade(pos: dict, exit_price: float, reason: str):
     if len(closed_trades) > 100:
         del closed_trades[:-100]
 
-    msg = f"Closed {pos['symbol']} ({reason}) PnL: {pnl_usd:+.2f}$ ({pnl_pct:+.1f}%)"
-    add_log(msg)
+    add_log(f"Closed {pos['symbol']} ({reason}) PnL: {pnl_usd:+.2f}$ ({pnl_pct:+.1f}%)")
 
 
 def evaluate_positions(price_map: dict):
@@ -173,6 +251,7 @@ def evaluate_positions(price_map: dict):
         return
     now = time.time()
     still_open = []
+    any_closed = False
     for pos in open_positions:
         mint = pos["mint"]
         cur_price = price_map.get(mint, pos.get("last_price", pos["entry_price"]))
@@ -193,6 +272,7 @@ def evaluate_positions(price_map: dict):
             close_reason = "TIME"
 
         if close_reason:
+            any_closed = True
             record_closed_trade(pos, cur_price, close_reason)
             tg(
                 f"CLOSED: {pos['symbol']} ({close_reason})\n"
@@ -203,6 +283,8 @@ def evaluate_positions(price_map: dict):
             still_open.append(pos)
 
     open_positions[:] = still_open
+    if any_closed:
+        sync_state_to_gsheet(force=True)
 
 
 def maybe_open_paper_trade(pair: dict):
@@ -248,6 +330,7 @@ def maybe_open_paper_trade(pair: dict):
     msg = f"OPENED: {symbol} | Size: ${size_usd:.2f} @ ${price_usd:.6f}"
     add_log(msg)
     tg(msg)
+    sync_state_to_gsheet(force=True)
 
 
 def handle_tg_command(text: str, chat_id: str):
@@ -271,16 +354,14 @@ def handle_tg_command(text: str, chat_id: str):
             pnl = get_current_today_pnl()
             last_kill = DESK.get("last_kill") or "None"
             recent = "\n".join(LOG[-5:]) if LOG else "No recent logs"
-            open_txt = format_open_positions()
-            closed_txt = format_closed_list(5)
             tg(
                 f"{format_status()}\n\n"
                 f"REVIEW\n"
                 f"Scanned:{DESK['scanned']} | Killed:{killed} | Skipped:{skipped} | "
                 f"Closed:{wins}W/{losses}L ({pnl:+.2f})\n"
                 f"Last Kill: {last_kill}\n\n"
-                f"{open_txt}\n\n"
-                f"{closed_txt}\n\n"
+                f"{format_open_positions()}\n\n"
+                f"{format_closed_list(5)}\n\n"
                 f"Recent:\n{recent}",
                 chat_id,
             )
@@ -295,44 +376,63 @@ def handle_tg_command(text: str, chat_id: str):
         try:
             val = float(parts[1].replace("$", "").strip())
             if callable(today_pnl):
-                tg("today_pnl is callable; cannot overwrite directly.", chat_id)
+                tg("today_pnl is callable; cannot overwrite.", chat_id)
                 return
             today_pnl = round(val, 2)
             DESK["today_pnl"] = today_pnl
+            sync_state_to_gsheet(force=True)
             tg(f"Today PnL updated to {today_pnl:+.2f} | {format_status()}", chat_id)
         except ValueError:
             tg("Usage: /pnl +12.50 or /pnl -4.20", chat_id)
     elif cmd == "/mktdraft":
-        if generate_marketing_drafts is None:
-            tg("marketing_agent.py not found in project.", chat_id)
-            return
         parts = (text or "").strip().split(maxsplit=1)
         topic = parts[1].strip() if len(parts) > 1 else "RICKSHAW"
         drafts = generate_marketing_drafts(topic=topic, style="street-funny")
         pending_mkt_draft = drafts
         tg(
-            "Draft Ready (Review Before Posting)\n\n"
-            f"X Post:\n{drafts['x']}\n\n"
-            f"Telegram Post:\n{drafts['telegram']}\n\n"
-            "Send /mktpost to publish to TG & get X copy.",
+            "X Draft Ready:\n\n"
+            f"{drafts['x']}\n\n"
+            "Schedule karne ke liye bhejein:\n"
+            "/xsched 14:30 (ya apna HH:MM time)",
             chat_id,
         )
-    elif cmd == "/mktpost":
-        if not pending_mkt_draft:
-            tg("Pehle /mktdraft bhej kar draft banayein.", chat_id)
+    elif cmd == "/xsched":
+        parts = (text or "").strip().split(maxsplit=2)
+        if len(parts) < 2:
+            tg("Usage:\n/xsched 14:30 (last draft)\n/xsched 20:00 Your X post text", chat_id)
             return
-        if send_telegram_html is None:
-            tg("send_telegram_html unavailable.", chat_id)
+        slot_time = parts[1].strip()
+        post_txt = parts[2].strip() if len(parts) >= 3 else (
+            pending_mkt_draft["x"] if pending_mkt_draft else ""
+        )
+        if not post_txt:
+            tg("Pehle /mktdraft banayein ya /xsched HH:MM Post text likhein.", chat_id)
             return
-        sent = send_telegram_html(pending_mkt_draft["telegram"], chat_id)
-        if sent:
+        try:
+            entry = schedule_x_post(slot_time, post_txt, repeat_daily=True)
+            sync_state_to_gsheet(force=True)
             tg(
-                "Telegram par post bhej diya gaya.\n\n"
-                f"X ke liye copy:\n{pending_mkt_draft['x']}",
+                f"X Slot Saved [{entry['time']} IST]:\n{entry['text']}",
                 chat_id,
             )
-        else:
-            tg("Telegram post bhejne mein dikkat aayi.", chat_id)
+        except ValueError as ve:
+            tg(str(ve), chat_id)
+    elif cmd == "/xlist":
+        slots = list_x_schedule()
+        if not slots:
+            tg("Koi X schedule set nahi hai. /xsched HH:MM text bhejein.", chat_id)
+            return
+        lines = ["Scheduled X Slots (IST):"]
+        for i, s in enumerate(slots, 1):
+            lines.append(f"{i}. [{s['time']}] {s['text'][:70]}...")
+        tg("\n".join(lines), chat_id)
+    elif cmd == "/xclear":
+        clear_x_schedule()
+        sync_state_to_gsheet(force=True)
+        tg("Saare X scheduled slots clear kar diye gaye.", chat_id)
+    elif cmd == "/sync":
+        sync_state_to_gsheet(force=True)
+        tg(f"Synced to Google Sheet. {format_status()}", chat_id)
     elif cmd == "/start":
         DESK["run"] = True
         tg("Desk is running.", chat_id)
@@ -354,7 +454,8 @@ def handle_tg_command(text: str, chat_id: str):
         closed_trades.clear()
         watchlist.clear()
         seen_mints.clear()
-        tg(f"Reset done. {format_status()}", chat_id)
+        sync_state_to_gsheet(force=True)
+        tg(f"Reset done & synced. {format_status()}", chat_id)
     elif cmd == "/tilt":
         DESK["tilt"] = round(DESK["tilt"] + 0.1, 2)
         tg(f"Tilt updated: {DESK['tilt']}", chat_id)
@@ -368,7 +469,7 @@ async def tg_cmd_loop():
     if not token:
         return
 
-    base_url = f"https://api.telegram.org/bot{token}"
+    base_url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){token}"
     while True:
         try:
             resp = await asyncio.to_thread(
@@ -490,6 +591,7 @@ def scan_dex_batch():
                 f"Scan +{count_inc} | Total: {DESK['scanned']} | "
                 f"Watch: {len(watchlist)} | SOL: ${sol_usd:.2f}"
             )
+            sync_state_to_gsheet(force=False)
     except Exception:
         pass
     return found
@@ -500,6 +602,11 @@ async def dex_and_timer_loop():
         try:
             if DESK["run"]:
                 await asyncio.to_thread(scan_dex_batch)
+            changed = await asyncio.to_thread(
+                run_due_x_slots, DESK.get("last_chat_id", "")
+            )
+            if changed:
+                await asyncio.to_thread(sync_state_to_gsheet, True)
         except Exception:
             pass
         await asyncio.sleep(10)
@@ -507,11 +614,14 @@ async def dex_and_timer_loop():
 
 async def main():
     start_health_server()
+    restored = await asyncio.to_thread(load_state_from_gsheet)
+    status_prefix = "Restored from Sheet!" if restored else "Fresh Start!"
     tg(
-        f"Hybrid Desk Online v2! Bank: ${DESK['bank']:.2f} | "
-        f"Commands: /status /open /closed /review /pnl /mktdraft /mktpost /resetbank"
+        f"Hybrid Desk Online ({status_prefix})\n"
+        f"{format_status()}\n"
+        f"Cmds: /open /closed /review /pnl /mktdraft /xsched /xlist /xclear /sync /resetbank"
     )
-    add_log("Hybrid Desk Online v2!")
+    add_log(f"Hybrid Desk Online ({status_prefix})")
     await asyncio.gather(
         tg_cmd_loop(),
         pump_stream(),
