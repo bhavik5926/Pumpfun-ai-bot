@@ -26,9 +26,30 @@ PUMP_WS_URL = "wss://pumpportal.fun/api/data"
 DEX_PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
 DEX_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens"
 
+# Paper trade settings (easily tunable)
+PAPER_TRADE_SIZE_USD = 10.0
+MIN_LIQUIDITY_USD = 5000.0
+MIN_VOLUME_H1_USD = 2000.0
+TP_PCT = 15.0        # +15% take profit
+SL_PCT = -10.0       # -10% stop loss
+MAX_HOLD_SEC = 180   # max 3 minutes hold in paper test
+MAX_OPEN_POS = 3
+
 watchlist = deque(maxlen=200)
 seen_mints = set()
+closed_trades = []
 tg_offset = 0
+
+DESK.setdefault("bank", 100.0)
+DESK.setdefault("scanned", 0)
+DESK.setdefault("paper", True)
+DESK.setdefault("run", True)
+DESK.setdefault("tilt", 0.0)
+DESK.setdefault("wins", 0)
+DESK.setdefault("losses", 0)
+DESK.setdefault("killed", 0)
+DESK.setdefault("skipped", 0)
+DESK.setdefault("last_kill", None)
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -58,6 +79,128 @@ def format_status() -> str:
     )
 
 
+def format_closed_list(limit: int = 10) -> str:
+    if not closed_trades:
+        return "Closed Trades: None yet."
+    recent_closed = closed_trades[-limit:]
+    lines = [f"Closed Trades (last {len(recent_closed)} of {len(closed_trades)}):"]
+    for idx, tr in enumerate(reversed(recent_closed), 1):
+        lines.append(
+            f"{idx}. {tr['symbol']} | In:${tr['entry']:.6f} -> Out:${tr['exit']:.6f} | "
+            f"PnL:{tr['pnl']:+.2f}$ ({tr['pnl_pct']:+.1f}%) | {tr['reason']} | {tr['ts']}"
+        )
+    return "\n".join(lines)
+
+
+def record_closed_trade(pos: dict, exit_price: float, reason: str):
+    entry_price = pos["entry_price"]
+    size_usd = pos["size_usd"]
+    pnl_pct = ((exit_price - entry_price) / entry_price * 100.0) if entry_price > 0 else 0.0
+    pnl_usd = round(size_usd * (pnl_pct / 100.0), 2)
+
+    DESK["bank"] = round(DESK["bank"] + size_usd + pnl_usd, 2)
+    if pnl_usd >= 0:
+        DESK["wins"] = DESK.get("wins", 0) + 1
+    else:
+        DESK["losses"] = DESK.get("losses", 0) + 1
+        DESK["last_kill"] = f"{pos['symbol']} ({pnl_usd:+.2f}$)"
+
+    ts_str = time.strftime("%H:%M:%S")
+    trade_rec = {
+        "mint": pos["mint"],
+        "symbol": pos["symbol"],
+        "entry": entry_price,
+        "exit": exit_price,
+        "size_usd": size_usd,
+        "pnl": pnl_usd,
+        "pnl_pct": pnl_pct,
+        "reason": reason,
+        "ts": ts_str,
+    }
+    closed_trades.append(trade_rec)
+    if len(closed_trades) > 100:
+        del closed_trades[:-100]
+
+    msg = f"Closed {pos['symbol']} ({reason}) PnL: {pnl_usd:+.2f}$ ({pnl_pct:+.1f}%)"
+    add_log(msg)
+
+
+def evaluate_positions(price_map: dict):
+    if not positions:
+        return
+    now = time.time()
+    still_open = []
+    for pos in positions:
+        mint = pos["mint"]
+        cur_price = price_map.get(mint, pos["entry_price"])
+        pnl_pct = (
+            ((cur_price - pos["entry_price"]) / pos["entry_price"]) * 100.0
+            if pos["entry_price"] > 0
+            else 0.0
+        )
+        age_sec = now - pos.get("opened_ts", now)
+
+        close_reason = None
+        if pnl_pct >= TP_PCT:
+            close_reason = "TP"
+        elif pnl_pct <= SL_PCT:
+            close_reason = "SL"
+        elif age_sec >= MAX_HOLD_SEC:
+            close_reason = "TIME"
+
+        if close_reason:
+            record_closed_trade(pos, cur_price, close_reason)
+        else:
+            still_open.append(pos)
+
+    positions[:] = still_open
+
+
+def maybe_open_paper_trade(pair: dict):
+    if not DESK.get("paper", True) or not DESK.get("run", True):
+        return
+    if len(positions) >= MAX_OPEN_POS:
+        return
+
+    base = pair.get("baseToken") or {}
+    mint = str(base.get("address") or "")
+    symbol = str(base.get("symbol") or (mint[:6] if mint else "TKN"))
+    if not mint:
+        return
+
+    if any(p.get("mint") == mint for p in positions):
+        return
+
+    try:
+        price_usd = float(pair.get("priceUsd") or 0)
+        liq_usd = float(((pair.get("liquidity") or {}).get("usd")) or 0)
+        vol_h1 = float(((pair.get("volume") or {}).get("h1")) or 0)
+    except Exception:
+        return
+
+    if price_usd <= 0:
+        return
+    if liq_usd < MIN_LIQUIDITY_USD or vol_h1 < MIN_VOLUME_H1_USD:
+        DESK["skipped"] = DESK.get("skipped", 0) + 1
+        return
+
+    size_usd = min(PAPER_TRADE_SIZE_USD, float(DESK.get("bank", 0.0)))
+    if size_usd < 1.0:
+        return
+
+    DESK["bank"] = round(DESK["bank"] - size_usd, 2)
+    positions.append(
+        {
+            "mint": mint,
+            "symbol": symbol,
+            "entry_price": price_usd,
+            "size_usd": size_usd,
+            "opened_ts": time.time(),
+        }
+    )
+    add_log(f"Opened paper {symbol} @ ${price_usd:.6f} (${size_usd:.2f})")
+
+
 def handle_tg_command(text: str, chat_id: str):
     if chat_id:
         DESK["last_chat_id"] = str(chat_id)
@@ -65,23 +208,30 @@ def handle_tg_command(text: str, chat_id: str):
 
     if cmd == "/status":
         tg(format_status(), chat_id)
+    elif cmd == "/closed":
+        tg(format_closed_list(10), chat_id)
     elif cmd == "/review":
-        killed = DESK.get("killed", 0)
-        skipped = DESK.get("skipped", 0)
-        wins = DESK.get("wins", 0)
-        losses = DESK.get("losses", 0)
-        pnl = today_pnl()
-        last_kill = DESK.get("last_kill") or "None"
-        recent = "\n".join(LOG[-5:]) if LOG else "No recent logs"
-        tg(
-            f"{format_status()}\n\n"
-            f"REVIEW\n"
-            f"Scanned:{DESK['scanned']} | Killed:{killed} | Skipped:{skipped} | "
-            f"Closed:{wins}W/{losses}L ({pnl:+.2f})\n"
-            f"Last Kill: {last_kill}\n\n"
-            f"Recent:\n{recent}",
-            chat_id,
-        )
+        try:
+            killed = DESK.get("killed", 0)
+            skipped = DESK.get("skipped", 0)
+            wins = DESK.get("wins", 0)
+            losses = DESK.get("losses", 0)
+            pnl = today_pnl()
+            last_kill = DESK.get("last_kill") or "None"
+            recent = "\n".join(LOG[-5:]) if LOG else "No recent logs"
+            closed_txt = format_closed_list(5)
+            tg(
+                f"{format_status()}\n\n"
+                f"REVIEW\n"
+                f"Scanned:{DESK['scanned']} | Killed:{killed} | Skipped:{skipped} | "
+                f"Closed:{wins}W/{losses}L ({pnl:+.2f})\n"
+                f"Last Kill: {last_kill}\n\n"
+                f"{closed_txt}\n\n"
+                f"Recent:\n{recent}",
+                chat_id,
+            )
+        except Exception as e:
+            tg(f"{format_status()}\nReview err: {e}", chat_id)
     elif cmd == "/start":
         DESK["run"] = True
         tg("Desk is running.", chat_id)
@@ -91,7 +241,12 @@ def handle_tg_command(text: str, chat_id: str):
     elif cmd == "/resetbank":
         DESK["bank"] = 100.0
         DESK["scanned"] = 0
+        DESK["wins"] = 0
+        DESK["losses"] = 0
+        DESK["skipped"] = 0
+        DESK["last_kill"] = None
         positions.clear()
+        closed_trades.clear()
         watchlist.clear()
         seen_mints.clear()
         tg(f"Reset done. {format_status()}", chat_id)
@@ -201,6 +356,7 @@ def scan_dex_batch():
 
     joined = ",".join(mints[:15])
     found = 0
+    price_map = {}
     try:
         r = requests.get(f"{DEX_TOKENS_URL}/{joined}", timeout=12)
         if r.ok:
@@ -208,10 +364,21 @@ def scan_dex_batch():
             seen_in_batch = set()
             for p in pairs:
                 base = p.get("baseToken") or {}
-                addr = base.get("address") or ""
+                addr = str(base.get("address") or "")
+                if addr:
+                    try:
+                        px = float(p.get("priceUsd") or 0)
+                        if px > 0 and addr not in price_map:
+                            price_map[addr] = px
+                    except Exception:
+                        pass
                 if addr and addr not in seen_in_batch:
                     seen_in_batch.add(addr)
                     found += 1
+                    maybe_open_paper_trade(p)
+
+            evaluate_positions(price_map)
+
             count_inc = len(seen_in_batch) if seen_in_batch else len(mints)
             DESK["scanned"] += count_inc
             add_log(
@@ -235,7 +402,10 @@ async def dex_and_timer_loop():
 
 async def main():
     start_health_server()
-    tg(f"Hybrid Desk Online v2! Bank: ${DESK['bank']:.2f} | Commands: /status /review /tilt /resetbank")
+    tg(
+        f"Hybrid Desk Online v2! Bank: ${DESK['bank']:.2f} | "
+        f"Commands: /status /closed /review /tilt /resetbank"
+    )
     add_log("Hybrid Desk Online v2!")
     await asyncio.gather(
         tg_cmd_loop(),
