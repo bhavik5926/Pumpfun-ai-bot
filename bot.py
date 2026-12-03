@@ -32,8 +32,8 @@ from marketing_agent import (
 )
 
 PUMP_WS_URL = "wss://pumpportal.fun/api/data"
-DEX_PROFILES_URL = "[https://api.dexscreener.com/token-profiles/latest/v1](https://api.dexscreener.com/token-profiles/latest/v1)"
-DEX_TOKENS_URL = "[https://api.dexscreener.com/latest/dex/tokens](https://api.dexscreener.com/latest/dex/tokens)"
+DEX_PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
+DEX_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens"
 GSHEET_WEBHOOK_URL = (os.getenv("GSHEET_WEBHOOK_URL") or "").strip()
 
 PAPER_TRADE_SIZE_USD = 10.0
@@ -467,9 +467,21 @@ async def tg_cmd_loop():
     global tg_offset
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
+        print("TG_LOOP: TELEGRAM_BOT_TOKEN is empty!", flush=True)
         return
 
-    base_url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){token}"
+    base_url = f"https://api.telegram.org/bot{token}"
+    try:
+        await asyncio.to_thread(
+            requests.get,
+            f"{base_url}/deleteWebhook",
+            params={"drop_pending_updates": False},
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"TG_LOOP deleteWebhook err: {e}", flush=True)
+
+    print("TG_LOOP: Polling started.", flush=True)
     while True:
         try:
             resp = await asyncio.to_thread(
@@ -479,30 +491,33 @@ async def tg_cmd_loop():
                 timeout=20,
             )
             if resp.status_code == 409:
-                await asyncio.sleep(12)
+                print("TG_LOOP: 409 Conflict (another bot instance is polling this token!)", flush=True)
+                await asyncio.sleep(10)
                 continue
 
             if not resp.ok:
-                await asyncio.sleep(6)
+                print(f"TG_LOOP HTTP {resp.status_code}: {resp.text[:120]}", flush=True)
+                await asyncio.sleep(5)
                 continue
 
             data = resp.json()
             if not data.get("ok"):
-                if data.get("error_code") == 409:
-                    await asyncio.sleep(12)
-                else:
-                    await asyncio.sleep(6)
+                print(f"TG_LOOP not ok: {data}", flush=True)
+                await asyncio.sleep(5)
                 continue
 
-            for upd in data.get("result", []):
+            results = data.get("result", [])
+            for upd in results:
                 tg_offset = upd["update_id"] + 1
                 msg = upd.get("message") or upd.get("edited_message") or {}
                 txt = msg.get("text", "")
                 cid = str((msg.get("chat") or {}).get("id", ""))
                 if txt:
+                    print(f"TG_CMD [{cid}]: {txt}", flush=True)
                     handle_tg_command(txt, cid)
-        except Exception:
-            await asyncio.sleep(6)
+        except Exception as e:
+            print(f"TG_LOOP exception: {e}", flush=True)
+            await asyncio.sleep(5)
 
 
 def add_to_watchlist(mint: str, symbol: str = ""):
