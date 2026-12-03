@@ -1,11 +1,7 @@
-import base64
 import datetime
-import hashlib
-import hmac
 import json
 import os
 import time
-import urllib.parse
 import uuid
 import requests
 
@@ -15,6 +11,11 @@ except Exception:
     genai = None
 
 SCHEDULE_FILE = os.getenv("X_SCHEDULE_FILE", "x_schedule.json")
+TOKEN_CACHE = {
+    "access_token": "",
+    "refresh_token": "",
+    "expires_at": 0.0,
+}
 
 
 def _build_client():
@@ -148,45 +149,55 @@ def clear_x_schedule():
     save_schedule([])
 
 
-def _oauth1_header(method: str, url: str, params: dict, creds: dict) -> str:
-    oauth_params = {
-        "oauth_consumer_key": creds["api_key"],
-        "oauth_nonce": uuid.uuid4().hex,
-        "oauth_signature_method": "HMAC-SHA1",
-        "oauth_timestamp": str(int(time.time())),
-        "oauth_token": creds["access_token"],
-        "oauth_version": "1.0",
-    }
-    all_params = {**params, **oauth_params}
-    encoded_sorted = "&".join(
-        f"{urllib.parse.quote(str(k), safe='~')}={urllib.parse.quote(str(v), safe='~')}"
-        for k, v in sorted(all_params.items())
-    )
-    base_string = "&".join(
-        [
-            urllib.parse.quote(method.upper(), safe="~"),
-            urllib.parse.quote(url, safe="~"),
-            urllib.parse.quote(encoded_sorted, safe="~"),
-        ]
-    )
-    signing_key = (
-        f"{urllib.parse.quote(creds['api_secret'], safe='~')}&"
-        f"{urllib.parse.quote(creds['access_secret'], safe='~')}"
-    )
-    digest = hmac.new(
-        signing_key.encode("utf-8"),
-        base_string.encode("utf-8"),
-        hashlib.sha1,
-    ).digest()
-    oauth_params["oauth_signature"] = urllib.parse.quote(
-        base64.b64encode(digest).decode("utf-8"),
-        safe="~",
-    )
-    header_str = ", ".join(
-        f'{urllib.parse.quote(k, safe="~")}="{urllib.parse.quote(str(v), safe="~")}"'
-        for k, v in sorted(oauth_params.items())
-    )
-    return f"OAuth {header_str}"
+def _get_x_access_token(force_refresh: bool = False) -> tuple[str, str]:
+    env_tok = (os.getenv("X_USER_TOKEN") or "").strip()
+    env_ref = (os.getenv("X_REFRESH_KEY") or "").strip()
+    cid = (os.getenv("X_CID") or "").strip()
+    csec = (os.getenv("X_CSEC") or "").strip()
+
+    if not TOKEN_CACHE["access_token"] and env_tok:
+        TOKEN_CACHE["access_token"] = env_tok
+    if not TOKEN_CACHE["refresh_token"] and env_ref:
+        TOKEN_CACHE["refresh_token"] = env_ref
+
+    cur_tok = TOKEN_CACHE["access_token"]
+    ref_tok = TOKEN_CACHE["refresh_token"]
+
+    if cur_tok and not force_refresh:
+        return cur_tok, ""
+
+    if not ref_tok or not cid:
+        if cur_tok:
+            return cur_tok, ""
+        return "", "X_USER_TOKEN set nahi hai"
+
+    try:
+        auth_pair = (cid, csec) if csec else None
+        payload = {
+            "grant_type": "refresh_token",
+            "refresh_token": ref_tok,
+            "client_id": cid,
+        }
+        r = requests.post(
+            "[https://api.x.com/2/oauth2/token](https://api.x.com/2/oauth2/token)",
+            data=payload,
+            auth=auth_pair,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            timeout=15,
+        )
+        if r.ok:
+            j = r.json()
+            new_tok = (j.get("access_token") or "").strip()
+            new_ref = (j.get("refresh_token") or ref_tok).strip()
+            exp_in = int(j.get("expires_in") or 7200)
+            if new_tok:
+                TOKEN_CACHE["access_token"] = new_tok
+                TOKEN_CACHE["refresh_token"] = new_ref
+                TOKEN_CACHE["expires_at"] = time.time() + max(60, exp_in - 60)
+                return new_tok, ""
+        return "", f"Token refresh failed ({r.status_code}): {r.text[:100]}"
+    except Exception as e:
+        return "", f"Token refresh error: {e}"
 
 
 def post_to_x(text: str) -> tuple[bool, str]:
@@ -194,27 +205,32 @@ def post_to_x(text: str) -> tuple[bool, str]:
     if not clean_text:
         return False, "Empty tweet text"
 
-    creds = {
-        "api_key": (os.getenv("X_API_KEY") or "").strip(),
-        "api_secret": (os.getenv("X_API_SECRET") or "").strip(),
-        "access_token": (os.getenv("X_ACCESS_TOKEN") or "").strip(),
-        "access_secret": (os.getenv("X_ACCESS_SECRET") or "").strip(),
-    }
-    if not all(creds.values()):
-        return False, "X API keys not set (copy-paste mode)"
+    tok, err = _get_x_access_token(force_refresh=False)
+    if not tok:
+        return False, err or "X OAuth2 token missing"
 
     url = "[https://api.x.com/2/tweets](https://api.x.com/2/tweets)"
-    auth = _oauth1_header("POST", url, {}, creds)
-    try:
-        r = requests.post(
+
+    def _send(bearer: str):
+        return requests.post(
             url,
             headers={
-                "Authorization": auth,
+                "Authorization": f"Bearer {bearer}",
                 "Content-Type": "application/json",
             },
             json={"text": clean_text},
             timeout=15,
         )
+
+    try:
+        r = _send(tok)
+        if r.status_code == 401:
+            ref_tok, ref_err = _get_x_access_token(force_refresh=True)
+            if ref_tok:
+                r = _send(ref_tok)
+            else:
+                return False, ref_err or "401 Unauthorized"
+
         if r.status_code in (200, 201):
             return True, "Posted on X"
         return False, f"X API {r.status_code}: {r.text[:120]}"
