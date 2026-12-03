@@ -41,7 +41,9 @@ MIN_LIQUIDITY_USD = 5000.0
 MIN_VOLUME_H1_USD = 2000.0
 TP_PCT = 15.0
 SL_PCT = -10.0
-MAX_HOLD_SEC = 180
+TRAIL_START_PCT = 8.0
+TRAIL_GAP_PCT = 5.0
+MAX_HOLD_SEC = 600
 MAX_OPEN_POS = 3
 
 watchlist = deque(maxlen=200)
@@ -150,6 +152,8 @@ def load_state_from_gsheet() -> bool:
 
         loaded_open = st.get("open_positions")
         if isinstance(loaded_open, list):
+            for p in loaded_open:
+                p.setdefault("max_pnl_pct", 0.0)
             open_positions[:] = loaded_open
 
         loaded_closed = st.get("closed_trades")
@@ -185,11 +189,12 @@ def format_open_positions() -> str:
         size = pos["size_usd"]
         pnl_pct = ((cur - entry) / entry * 100.0) if entry > 0 else 0.0
         pnl_usd = size * (pnl_pct / 100.0)
+        peak_pct = pos.get("max_pnl_pct", 0.0)
         age = int(now - pos.get("opened_ts", now))
         lines.append(
             f"{idx}. {pos['symbol']} | Size:${size:.2f} | "
             f"In:${entry:.6f} -> Now:${cur:.6f} | "
-            f"Live PnL:{pnl_usd:+.2f}$ ({pnl_pct:+.1f}%) | {age}s"
+            f"Live PnL:{pnl_usd:+.2f}$ ({pnl_pct:+.1f}%, Peak:{peak_pct:+.1f}%) | {age}s"
         )
     return "\n".join(lines)
 
@@ -261,11 +266,18 @@ def evaluate_positions(price_map: dict):
             if pos["entry_price"] > 0
             else 0.0
         )
+        if pnl_pct > pos.get("max_pnl_pct", 0.0):
+            pos["max_pnl_pct"] = pnl_pct
+
         age_sec = now - pos.get("opened_ts", now)
+        peak_pnl = pos.get("max_pnl_pct", 0.0)
+        trail_stop_pct = peak_pnl - TRAIL_GAP_PCT
 
         close_reason = None
         if pnl_pct >= TP_PCT:
             close_reason = "TP"
+        elif peak_pnl >= TRAIL_START_PCT and pnl_pct <= trail_stop_pct:
+            close_reason = "TSL"
         elif pnl_pct <= SL_PCT:
             close_reason = "SL"
         elif age_sec >= MAX_HOLD_SEC:
@@ -277,7 +289,7 @@ def evaluate_positions(price_map: dict):
             tg(
                 f"CLOSED: {pos['symbol']} ({close_reason})\n"
                 f"In: ${pos['entry_price']:.6f} -> Out: ${cur_price:.6f}\n"
-                f"PnL: {pnl_pct:+.1f}% | Bank: ${DESK['bank']:.2f}"
+                f"PnL: {pnl_pct:+.1f}% (Peak: {peak_pnl:+.1f}%) | Bank: ${DESK['bank']:.2f}"
             )
         else:
             still_open.append(pos)
@@ -323,6 +335,7 @@ def maybe_open_paper_trade(pair: dict):
             "symbol": symbol,
             "entry_price": price_usd,
             "last_price": price_usd,
+            "max_pnl_pct": 0.0,
             "size_usd": size_usd,
             "opened_ts": time.time(),
         }
